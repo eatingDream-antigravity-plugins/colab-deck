@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.4](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.3...v0.3.4) (2026-11-28)
+
+
+### Bug Fixes
+
+* **panel:** adopt Panel Kit v0.4.2 theme and high-density compact layout ([2c87f6e](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/2c87f6e564c3f9593e787c3cea99397f8ac67b78))
+
 ## [0.3.3](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.2...v0.3.3) (2026-11-28)
 
 
