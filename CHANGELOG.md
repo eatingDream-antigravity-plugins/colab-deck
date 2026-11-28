@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.2...v0.3.3) (2026-11-28)
+
+
+### Bug Fixes
+
+* eliminate Frame-0 white flash, keep idle SWR fresh, and polish EN/ZH copy ([#21](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/21)) ([5cdbf95](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/5cdbf95e27faab3bd30af0144754cf01b298f101))
+
 ## [0.3.2](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.1...v0.3.2) (2026-11-28)
 
 
