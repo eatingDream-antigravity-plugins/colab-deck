@@ -334,32 +334,52 @@ fn apply_ssr_theme(html: &str, eff_theme: &str) -> String {
     if eff_theme != "light" {
         return html.to_owned();
     }
-    let mut out = html
-        .replacen("data-theme=\"dark\"", "data-theme=\"light\"", 1)
-        .replacen("data-theme='dark'", "data-theme=\"light\"", 1);
-    if !out.contains("data-theme=\"light\"") && !out.contains("data-theme='light'") {
-        out = out.replacen(
-            "style=\"background:#0B0D12;color-scheme:dark\"",
-            "data-theme=\"light\" style=\"background:#F8FAFD;color-scheme:light\"",
+    let mut out = match html
+        .find("<html")
+        .and_then(|s| html[s..].find('>').map(|r| (s, s + r)))
+    {
+        Some((html_start, tag_end)) => {
+            let mut tag = html[html_start..tag_end]
+                .replacen("data-theme=\"dark\"", "data-theme=\"light\"", 1)
+                .replacen("data-theme='dark'", "data-theme=\"light\"", 1);
+            if !tag.contains("data-theme=\"light\"") && !tag.contains("data-theme='light'") {
+                let with_attr = tag.replacen(
+                    "style=\"background:#0B0D12;color-scheme:dark\"",
+                    "data-theme=\"light\" style=\"background:#F8FAFD;color-scheme:light\"",
+                    1,
+                );
+                tag = if with_attr == tag {
+                    tag.replacen("<html", "<html data-theme=\"light\"", 1)
+                } else {
+                    with_attr
+                };
+            } else {
+                tag = tag.replacen(
+                    "style=\"background:#0B0D12;color-scheme:dark\"",
+                    "style=\"background:#F8FAFD;color-scheme:light\"",
+                    1,
+                );
+            }
+            let mut s = String::with_capacity(html.len() + 32);
+            s.push_str(&html[..html_start]);
+            s.push_str(&tag);
+            s.push_str(&html[tag_end..]);
+            s
+        }
+        None => html.to_owned(),
+    };
+    out = out
+        .replacen(
+            "<meta name=\"color-scheme\" content=\"dark\">",
+            "<meta name=\"color-scheme\" content=\"light\">",
+            1,
+        )
+        .replacen(
+            "<body style=\"background:#0B0D12\">",
+            "<body style=\"background:#F8FAFD\">",
             1,
         );
-    } else {
-        out = out.replacen(
-            "style=\"background:#0B0D12;color-scheme:dark\"",
-            "style=\"background:#F8FAFD;color-scheme:light\"",
-            1,
-        );
-    }
-    out.replacen(
-        "<meta name=\"color-scheme\" content=\"dark\">",
-        "<meta name=\"color-scheme\" content=\"light\">",
-        1,
-    )
-    .replacen(
-        "<body style=\"background:#0B0D12\">",
-        "<body style=\"background:#F8FAFD\">",
-        1,
-    )
+    out
 }
 
 pub fn read_resource_json(

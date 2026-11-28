@@ -588,8 +588,8 @@ const setv = (() => {
   const aId = IN(null, "ai"), aLb = IN(null, "al"), aEm = IN({ c: "ae", placeholder: "user@example.com" });
   const flds = mkFlds([...GF, ["mc", KMC, NM, { min: 1, max: 8 }], ["p2", KPA, NM, { min: 10, max: 600, step: 5 }], ["p3", KPI, NM, { min: 30, max: 3600, step: 30 }]]), form = mkFrm(flds);
   const sP = SP("mt mn el"), sCp = BS("", "cp", "cu"), lAdc = SP(), [d1, d2, d3] = S3(3, PL0), d4 = SP("mt mn el");
-  const thBtns = THS.map((v, i) => B("", "th", `th${i}`, { "data-v": v, role: "radio", "aria-checked": ST(themePref === v) }));
-  const thRow = RW(R(SP("kl"), "th"), DV({ c: "seg", role: "radiogroup" }, ...thBtns));
+  const thBtns = THS.map((v, i) => B("", "th", `th${i}`, { "data-v": v, [AP]: ST(themePref === v) }));
+  const thRow = RW(R(SP("kl"), "th"), DV("seg", ...thBtns));
   $("v-settings").append(
     DV("g2",
       CD(RW(R(SP(TT0), "bm"), bmP), DV("rl ag", bD, bR)),
@@ -603,7 +603,7 @@ const setv = (() => {
     form, aId, aLb, aEm,
     r(s: Snap): void {
       const { settings, accounts: accs = [], backend_mode: bm, settings_path: spath = "" } = s, def = settings?.defaults || {}, g = def.guard || {}, env = s.env || {}, mock = bm === "mock";
-      thBtns.forEach((b) => A(b, "aria-checked", ST(b.dataset.v === themePref)));
+      thBtns.forEach((b) => A(b, AP, ST(b.dataset.v === themePref)));
       PK(bmP, mock ? "dm" : "rl", mock ? WN : OK); bD.className = `b${mock ? " c" : ""}`; bR.className = `b${!mock ? " c" : ""}`;
       sync(aL, accs, (a) => a.id, () => { const l = SP(TT0), m = SP(PL0), em = SP(MT), ac = PL(OK, ""), sw = BS("", "sw"), rm = BS("d", "rm", null, { t: "×" }); return [IT(RW(RL(l, m, em, ac), RL(sw, rm))), l, m, em, ac, sw, rm] as const; }, (r, a) => {
         const { id, auth_mode: am, email } = a, act = id === actA()?.id, rmA = armed === `rm:${id}`;
@@ -769,7 +769,7 @@ const persistHostTheme = (ht: "light" | "dark"): void => {
   if (!connOk || ht === lastHostTheme) return;
   const prev = lastHostTheme;
   lastHostTheme = ht;
-  void A1(TK, "update", { patch: { last_host_theme: ht } }).catch(() => { if (lastHostTheme === ht) lastHostTheme = prev; });
+  void A1(TK, "update", { patch: { last_host_theme: ht } }).then((r) => { if (!r && lastHostTheme === ht) lastHostTheme = prev; }).catch(() => { if (lastHostTheme === ht) lastHostTheme = prev; });
 };
 bridge.onhostthemechanged = persistHostTheme;
 bridge.ontoolresult = (res) => onSnap(parseR(res as McpToolResult), epoch);
