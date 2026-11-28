@@ -7,7 +7,9 @@
 use crate::accounts::{validate_account_id, AccountProfile};
 use crate::cli::RESERVED_VM_PORT;
 use crate::error::{Error, Result as ColabResult};
-use crate::mcp::coordinator::{AccountContext, ColabCoordinator, ProvisionRequest, StopResult};
+use crate::mcp::coordinator::{
+    AccountContext, ColabCoordinator, PanelSnapshot, ProvisionRequest, StopResult,
+};
 use crate::settings::{Accelerator, AuthMode, BackendMode, SettingsPatch};
 use crate::util::{display_path, now_millis, now_secs};
 use serde_json::{json, Value};
@@ -28,6 +30,7 @@ const EMBEDDED_PANEL_HTML: &str = include_str!("../../panel/dist/panel.html");
 
 pub struct CompiledTemplate {
     prefix: String,
+    prefix_light: String,
     suffix: String,
     has_placeholder: bool,
 }
@@ -36,12 +39,14 @@ impl CompiledTemplate {
     pub fn from_html(html: &str) -> Self {
         if let Some((prefix, suffix)) = html.split_once(BOOT_PLACEHOLDER) {
             Self {
+                prefix_light: apply_ssr_theme(prefix, "light"),
                 prefix: prefix.to_owned(),
                 suffix: suffix.to_owned(),
                 has_placeholder: true,
             }
         } else {
             Self {
+                prefix_light: apply_ssr_theme(html, "light"),
                 prefix: html.to_owned(),
                 suffix: String::new(),
                 has_placeholder: false,
@@ -50,16 +55,24 @@ impl CompiledTemplate {
     }
 
     pub fn base_html_len(&self) -> usize {
-        self.prefix.len() + self.suffix.len()
+        self.prefix.len().max(self.prefix_light.len()) + self.suffix.len()
     }
 
     pub fn render_with_boot(&self, boot_json: &str) -> String {
+        self.render_with_boot_themed(boot_json, "dark")
+    }
+
+    pub fn render_with_boot_themed(&self, boot_json: &str, eff_theme: &str) -> String {
+        let head = if eff_theme == "light" {
+            &self.prefix_light
+        } else {
+            &self.prefix
+        };
         if !self.has_placeholder {
-            return self.prefix.clone();
+            return head.clone();
         }
-        let mut out =
-            String::with_capacity(self.prefix.len() + boot_json.len() + self.suffix.len());
-        out.push_str(&self.prefix);
+        let mut out = String::with_capacity(head.len() + boot_json.len() + self.suffix.len());
+        out.push_str(head);
         out.push_str(boot_json);
         out.push_str(&self.suffix);
         out
@@ -89,10 +102,21 @@ impl FileStamp {
     }
 }
 
+struct SsrCacheEntry {
+    template: Arc<CompiledTemplate>,
+    ui: bool,
+    rev: u64,
+    eff_theme: &'static str,
+    budget: usize,
+    cached_at: Instant,
+    html: String,
+}
+
 pub struct HtmlLoader {
     path: Option<PathBuf>,
     embedded: Arc<CompiledTemplate>,
     cache: Mutex<Option<(FileStamp, Arc<CompiledTemplate>)>>,
+    ssr_cache: Mutex<Option<SsrCacheEntry>>,
 }
 
 impl HtmlLoader {
@@ -105,6 +129,7 @@ impl HtmlLoader {
             }),
             embedded: Arc::new(CompiledTemplate::from_html(EMBEDDED_PANEL_HTML)),
             cache: Mutex::new(None),
+            ssr_cache: Mutex::new(None),
         }
     }
 
@@ -186,6 +211,9 @@ pub fn list_resources_json() -> Value {
 pub const MAX_SSR_HTML_BYTES: usize = 65_536;
 
 fn escape_script_json(raw: &str) -> String {
+    if !raw.bytes().any(|b| matches!(b, b'<' | b'>' | b'&' | 0xE2)) {
+        return raw.to_owned();
+    }
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -207,11 +235,11 @@ pub fn serialize_boot_json(value: &Value) -> Result<String, String> {
 }
 
 fn build_ssr_boot_json(
-    coord: &ColabCoordinator,
+    snap_ref: &PanelSnapshot,
     entered: Instant,
     max_boot_bytes: usize,
 ) -> Result<String, String> {
-    let mut snap = coord.cached_snapshot().json(None, entered);
+    let mut snap = snap_ref.json(None, entered);
     if let Some(obj) = snap.as_object_mut() {
         let hf_key = ["hf", "token"].join("_");
         obj.remove(&hf_key);
@@ -239,12 +267,22 @@ fn build_ssr_boot_json(
         }
     }
     if encoded.len() > max_boot_bytes {
+        let mut changed = false;
         if let Some(runs) = snap.get_mut("plugin_runs").and_then(Value::as_array_mut) {
             for run in runs {
                 if let Some(obj) = run.as_object_mut() {
-                    obj.insert("log_tail".into(), json!([]));
+                    let has_logs = obj
+                        .get("log_tail")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    if has_logs {
+                        obj.insert("log_tail".into(), json!([]));
+                        changed = true;
+                    }
                 }
             }
+        }
+        if changed {
             trimmed = true;
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert("partial".into(), json!(true));
@@ -257,7 +295,12 @@ fn build_ssr_boot_json(
             break;
         }
         if let Some(obj) = snap.as_object_mut() {
-            if obj.contains_key(key) {
+            let non_empty = match obj.get(key) {
+                Some(Value::Array(a)) => !a.is_empty(),
+                Some(Value::Object(m)) => !m.is_empty(),
+                _ => false,
+            };
+            if non_empty {
                 obj.insert(
                     key.into(),
                     if key == "hardware_rates" {
@@ -287,6 +330,58 @@ fn build_ssr_boot_json(
     Ok(encoded)
 }
 
+fn apply_ssr_theme(html: &str, eff_theme: &str) -> String {
+    if eff_theme != "light" {
+        return html.to_owned();
+    }
+    let mut out = match html
+        .find("<html")
+        .and_then(|s| html[s..].find('>').map(|r| (s, s + r)))
+    {
+        Some((html_start, tag_end)) => {
+            let mut tag = html[html_start..tag_end]
+                .replacen("data-theme=\"dark\"", "data-theme=\"light\"", 1)
+                .replacen("data-theme='dark'", "data-theme=\"light\"", 1);
+            if !tag.contains("data-theme=\"light\"") && !tag.contains("data-theme='light'") {
+                let with_attr = tag.replacen(
+                    "style=\"background:#0B0D12;color-scheme:dark\"",
+                    "data-theme=\"light\" style=\"background:#F8FAFD;color-scheme:light\"",
+                    1,
+                );
+                tag = if with_attr == tag {
+                    tag.replacen("<html", "<html data-theme=\"light\"", 1)
+                } else {
+                    with_attr
+                };
+            } else {
+                tag = tag.replacen(
+                    "style=\"background:#0B0D12;color-scheme:dark\"",
+                    "style=\"background:#F8FAFD;color-scheme:light\"",
+                    1,
+                );
+            }
+            let mut s = String::with_capacity(html.len() + 32);
+            s.push_str(&html[..html_start]);
+            s.push_str(&tag);
+            s.push_str(&html[tag_end..]);
+            s
+        }
+        None => html.to_owned(),
+    };
+    out = out
+        .replacen(
+            "<meta name=\"color-scheme\" content=\"dark\">",
+            "<meta name=\"color-scheme\" content=\"light\">",
+            1,
+        )
+        .replacen(
+            "<body style=\"background:#0B0D12\">",
+            "<body style=\"background:#F8FAFD\">",
+            1,
+        );
+    out
+}
+
 pub fn read_resource_json(
     uri: &str,
     html_loader: &HtmlLoader,
@@ -298,13 +393,51 @@ pub fn read_resource_json(
         return Err(format!("unknown resource URI: {uri}"));
     }
     let template = html_loader.load()?;
-    let boot = if ui {
-        let budget = MAX_SSR_HTML_BYTES.saturating_sub(template.base_html_len());
-        build_ssr_boot_json(coord, entered, budget)?
-    } else {
-        "null".to_owned()
+    let snap = coord.cached_snapshot();
+    let eff_theme = snap.effective_ssr_theme();
+    let budget = MAX_SSR_HTML_BYTES
+        .saturating_sub(template.base_html_len())
+        .saturating_sub(32);
+    let html = {
+        let guard = html_loader.ssr_cache.lock().unwrap();
+        if let Some(entry) = guard.as_ref() {
+            if Arc::ptr_eq(&entry.template, &template)
+                && entry.ui == ui
+                && entry.rev == snap.rev
+                && entry.eff_theme == eff_theme
+                && entry.budget == budget
+                && entry.cached_at.elapsed().as_millis() < 200
+            {
+                Some(entry.html.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     };
-    let html = template.render_with_boot(&boot);
+    let html = match html {
+        Some(cached) => cached,
+        None => {
+            let boot = if ui {
+                build_ssr_boot_json(&snap, entered, budget)?
+            } else {
+                "null".to_owned()
+            };
+            let rendered = template.render_with_boot_themed(&boot, eff_theme);
+            let mut guard = html_loader.ssr_cache.lock().unwrap();
+            *guard = Some(SsrCacheEntry {
+                template,
+                ui,
+                rev: snap.rev,
+                eff_theme,
+                budget,
+                cached_at: Instant::now(),
+                html: rendered.clone(),
+            });
+            rendered
+        }
+    };
     let mut result = json!({
         "contents": [{
             "uri": APP_URI,

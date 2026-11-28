@@ -1771,3 +1771,64 @@ fn ssr_boot_redaction_escaping_size_budget_and_warm_read_latency() {
     assert_eq!(tight_boot["partial"], true);
     coord.shutdown();
 }
+
+#[test]
+fn resources_read_rewrites_byte0_ssr_theme() {
+    let dir = PrivateDir::new(&std::env::temp_dir(), "ssr-theme").unwrap();
+    let coord = ColabCoordinator::with_host(dir.path().to_path_buf(), Some(true), Host::denied());
+    let html_path = dir.path().join("panel.html");
+    fs::write(
+        &html_path,
+        "<!doctype html><html lang=\"zh-CN\" style=\"background:#0B0D12;color-scheme:dark\"><head><meta name=\"color-scheme\" content=\"dark\"></head><body style=\"background:#0B0D12\"><script type=\"module\">window.__COLAB_BOOT__=[/*__COLAB_MCP_BOOT__*/][0];</script></body></html>",
+    )
+    .unwrap();
+    let loader = HtmlLoader::new(Some(html_path));
+    let mut conn = Connection::default();
+    let _ = rpc(
+        &mut conn,
+        &coord,
+        &loader,
+        0,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "clientInfo": {"name": "fixture", "version": "0"},
+            "capabilities": { "extensions": { "io.modelcontextprotocol/ui": { "mimeTypes": [APP_MIME] } } }
+        }),
+    );
+    assert!(handle_rpc(
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        &mut conn,
+        &coord,
+        &loader
+    )
+    .is_none());
+
+    let set_res = rpc(
+        &mut conn,
+        &coord,
+        &loader,
+        1,
+        "tools/call",
+        json!({ "name": "colab_app_settings", "arguments": { "action": "update", "patch": { "theme": "system", "last_host_theme": "light" } } }),
+    );
+    assert_eq!(set_res["result"]["isError"], false);
+    assert_eq!(
+        set_res["result"]["structuredContent"]["settings"]["last_host_theme"],
+        "light"
+    );
+
+    let read_res = rpc(
+        &mut conn,
+        &coord,
+        &loader,
+        2,
+        "resources/read",
+        json!({ "uri": APP_URI }),
+    );
+    let html = read_res["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(html.contains("data-theme=\"light\" style=\"background:#F8FAFD;color-scheme:light\""));
+    assert!(html.contains("<meta name=\"color-scheme\" content=\"light\">"));
+    assert!(html.contains("<body style=\"background:#F8FAFD\">"));
+    coord.shutdown();
+}

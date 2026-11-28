@@ -173,7 +173,7 @@ test("packed panel.html passes Panel Kit Lucid Indigo invariants and security/UX
   assert.ok(appSrc.includes('en ? "ec" : "bo"'), "sessions card must use External CLI/Browser badge");
   assert.ok(!html.includes('class="cd"></span>'), "auto chip dot must not collide with .cd card class");
   assert.ok(html.includes("max-width:520px"), "narrow breakpoint must be 520px");
-  assert.ok(html.includes("max-width:640px"), "2x2 KPI breakpoint must be 640px");
+  assert.ok(html.includes("max-width:539px"), "2x2 KPI breakpoint must be 539px");
   assert.ok(appSrc.includes("pollSeq"), "app.ts must drop stale replies with monotonic pollSeq");
   assert.ok(appSrc.includes("snapFromCache"), "app.ts must clear snapFromCache on live poll");
   assert.ok(appSrc.includes("snap?.partial"), "app.ts must force full poll when SSR boot was trimmed");

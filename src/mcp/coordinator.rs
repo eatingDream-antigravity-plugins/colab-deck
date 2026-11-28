@@ -267,6 +267,24 @@ pub struct PanelSnapshot {
 }
 
 impl PanelSnapshot {
+    pub fn effective_ssr_theme(&self) -> &'static str {
+        let settings = self.payload.get("settings").and_then(Value::as_object);
+        let theme = settings
+            .and_then(|s| s.get("theme"))
+            .and_then(Value::as_str)
+            .unwrap_or("system");
+        let last_host = settings
+            .and_then(|s| s.get("last_host_theme").or_else(|| s.get("lastHostTheme")))
+            .and_then(Value::as_str)
+            .unwrap_or("dark");
+        let eff = if theme == "system" { last_host } else { theme };
+        if eff == "light" {
+            "light"
+        } else {
+            "dark"
+        }
+    }
+
     pub fn json(&self, since_rev: Option<u64>, entered: Instant) -> Value {
         Self::snapshot_json(&self.payload, self.rev, since_rev, entered)
     }
