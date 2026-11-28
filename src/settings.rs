@@ -251,7 +251,19 @@ pub struct Settings {
     pub backend_mode: BackendMode,
     #[serde(alias = "lang")]
     pub locale: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_last_host_theme", alias = "lastHostTheme")]
+    pub last_host_theme: String,
     pub defaults: Defaults,
+}
+
+fn default_theme() -> String {
+    "system".to_owned()
+}
+
+fn default_last_host_theme() -> String {
+    "dark".to_owned()
 }
 
 impl Default for Settings {
@@ -260,6 +272,8 @@ impl Default for Settings {
             auth_mode: AuthMode::Adc,
             backend_mode: BackendMode::Real,
             locale: "zh-CN".to_owned(),
+            theme: default_theme(),
+            last_host_theme: default_last_host_theme(),
             defaults: Defaults::default(),
         }
     }
@@ -272,6 +286,9 @@ pub struct SettingsPatch {
     pub backend_mode: Option<BackendMode>,
     #[serde(alias = "lang")]
     pub locale: Option<String>,
+    pub theme: Option<String>,
+    #[serde(alias = "lastHostTheme")]
+    pub last_host_theme: Option<String>,
     pub accelerator: Option<Accelerator>,
     pub high_mem: Option<bool>,
     #[serde(default, deserialize_with = "present_nullable")]
@@ -457,6 +474,22 @@ impl Settings {
         if let Some(v) = patch.locale {
             if matches!(v.as_str(), "en" | "zh-CN") {
                 cur.locale = v;
+            }
+        }
+        if let Some(v) = patch.theme {
+            let trimmed = v.trim();
+            if matches!(trimmed, "system" | "light" | "dark") {
+                cur.theme = trimmed.to_owned();
+            } else {
+                return Err(Error::invalid("theme", "must be system, light, or dark"));
+            }
+        }
+        if let Some(v) = patch.last_host_theme {
+            let trimmed = v.trim();
+            if matches!(trimmed, "light" | "dark") {
+                cur.last_host_theme = trimmed.to_owned();
+            } else {
+                return Err(Error::invalid("last_host_theme", "must be light or dark"));
             }
         }
         if let Some(v) = patch.accelerator {

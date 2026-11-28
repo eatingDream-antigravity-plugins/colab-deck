@@ -1,4 +1,4 @@
-import { App, type ToolCallResult } from "./kit/bridge.ts";
+import { App, type ThemePreference, type ToolCallResult } from "./kit/bridge.ts";
 import { tr, fmtDur, fmtCu, fmtErr, projectChart, type BalancePoint, type Locale, type LocalizedText } from "./i18n.ts";
 import { adaptPollDelay, canSchedulePoll, readCachedSnap, selectBootHydration, updateEwmaRtt, writeCachedSnap, type StorageLike } from "./sync.ts";
 
@@ -189,6 +189,8 @@ interface GuardSettings {
 
 interface Settings {
   locale?: string;
+  theme?: string;
+  last_host_theme?: string;
   defaults?: {
     accelerator?: string;
     min_vram_mib?: number | null;
@@ -338,7 +340,10 @@ const mkFlds = (defs: readonly FieldDef[]): [HTMLDivElement, HTMLSelectElement |
 });
 const mkFrm = (flds: readonly [HTMLDivElement, unknown][], cb?: () => void): DirtyForm => { const f: DirtyForm = E("form", "fg", ...flds.map((x) => x[0])); f.oninput = () => (f._d = 1); f.onchange = () => { f._d = 1; cb?.(); }; return f; };
 
+const THS: readonly ThemePreference[] = ["system", "light", "dark"];
+const parseTh = (v: unknown): ThemePreference => (v === "light" || v === "dark" ? v : "system");
 let snap: Snap | null = null, snapAt = Date.now(), lastSync = 0, snapFromCache = false, tab: TabId = TABS[0], lang: Locale = ZH, pickedLang = false, chartIdx = 2;
+let themePref: ThemePreference = "system", lastHostTheme: "light" | "dark" = "dark", themeLocked = false;
 let auto = true, busy = false, pollT: ReturnType<typeof setTimeout> | null = null, delayMs = 4e3, ewmaRttMs = 0, pollSeq = 0, failCount = 0, down = false, connOk = false, epoch = 0, snapEp = -1;
 let armed: string | null = null, swPrev: { id: string; data: SwitchPreviewData } | null = null, hfModels: HfModel[] = [], hfFit: HfFitResult | null = null, selPlg = LL, builtPlg: string | null = null, selRepo = "unsloth/Qwen3-32B-GGUF";
 let bnr: BannerState | null = null, bnrRaw = false, dimErr: string | null = null, fbT: ReturnType<typeof setTimeout> | undefined;
@@ -414,7 +419,9 @@ const ov = (() => {
   const svg = S("svg", { class: "sp", viewBox: "0 0 320 68", preserveAspectRatio: "none" }, S("path", { d: "M0 6H320M0 34H320M0 62H320", stroke: "var(--l2)", "vector-effect": "non-scaling-stroke" }), area, poly, tip);
   const spEmp = R(DH("ce"), "ce"), xRow = DV("cx", ...xs), spC = DH("cd", RW(RL(R(SP("kl"), "bt"), spD), DV("seg", ...rBtns)), DV("cg", yCol, DV("ov", svg, spEmp), xRow));
   const wL = DV(LS), wC = CK0(WN, R(DV(TT0), "gw"), wL), oL = DV(LS), oC = CK0(WN, R(DV(TT0), "ot"), R(DV(MU), "od"), oL);
-  $("v-overview").append(DV("cd hero", DV("hg", ...cs.map((c) => c[0]))), suC, psEl, spC, wC, oC, CD(R(DV(TT0), "qa"), RL(...[["b p", "sessions", "ng"], ["b c", "deploy", "dg"], ["b", "tunnels", "fw"]].map(([c, v, k]) => B(c, "gt", k, { "data-v": v })))));
+  const qaC = CD(R(DV(TT0), "qa"), DV("rl ag", ...[["b p", "sessions", "ng"], ["b c", "deploy", "dg"], ["b", "tunnels", "fw"]].map(([c, v, k]) => B(c, "gt", k, { "data-v": v }))));
+  const ovPair = DV("g2", spC, qaC);
+  $("v-overview").append(DV("cd hero", DV("hg", ...cs.map((c) => c[0]))), suC, psEl, ovPair, wC, oC);
 
   return (s: Snap): void => {
     const { usage: u, sessions: ss = [], pending_stops: pss = [], syncing: sy, backend_mode: bm, balance_history: bh = [] } = s, env = s.env || {};
@@ -428,7 +435,7 @@ const ov = (() => {
     psR(pss, ss);
 
     const ch = projectChart(bh, RNG[chartIdx][0], nowS());
-    H(spC, !ch.visible);
+    H(spC, !ch.visible); TG(ovPair, "g2", ch.visible);
     if (ch.visible) {
       rBtns.forEach((b, i) => A(b, AP, ST(i === chartIdx)));
       [svg, yCol, xRow].forEach((n) => H(n, ch.sparse)); H(spEmp, !ch.sparse);
@@ -471,7 +478,7 @@ const sv = (() => {
       });
       HE(emp, sL, ss.length);
       sync(sL, ss, (x) => x.endpoint || x.display_name || "", () => {
-        const nm = SP("tt mn"), [hw, wd] = S3(2, PL0), stp = BS("d", ""), dsc = DV(MU), [up, rt, sp] = S3(3), bs = ["we", "", "qf", "ou", "rk"].map((a) => BS("", a)), acts = RL(...bs);
+        const nm = SP("tt mn"), [hw, wd] = S3(2, PL0), stp = BS("d", ""), dsc = DV(MU), [up, rt, sp] = S3(3), bs = ["we", "", "qf", "ou", "rk"].map((a) => BS("", a)), acts = DV("rl ag", ...bs);
         return [CD(RW(RL(nm, hw, wd), stp), dsc, DV("rw mt mn", up, rt, sp), acts), nm, hw, wd, stp, dsc, up, rt, sp, acts, bs[0], bs[1], bs[2], bs[3], bs[4]] as const;
       }, (r, x) => {
         const { display_name: dn = "", endpoint: ep = "", hardware: hw, watchdog: wd, is_orphan: orp, shape, gpu, vram_mib: vm, rate_cu_per_hour: rph, rate_measured: rm0, pending_stop: ps0, state: st0, external_name: en } = x;
@@ -507,7 +514,7 @@ const tv = (() => {
       syncSel(sel, nm); sel.disabled = op.disabled = !nm.length; HE(emp, list, ts.length);
       sync(list, ts, (u) => u.id, () => {
         const u = SP("mn tt"), tg = SP(MT), st = SP(PL0), hl = PL("", "", 1), bs = [["c", "ol"], ["", "cp"], ["d", "ct"], ["", "dt"]].map(([c, a]) => BS(c, a)), er = DH(MU);
-        return [CD(RW(RL(u, tg, st, hl), RL(...bs)), er), u, tg, st, hl, bs[0], bs[1], bs[2], bs[3], er] as const;
+        return [CD(RW(RL(u, tg, st, hl), DV("rl ag", ...bs)), er), u, tg, st, hl, bs[0], bs[1], bs[2], bs[3], er] as const;
       }, (r, { id, local_url: url, spec, state: stO, healthy: hl }) => {
         const st = stO?.state || "unknown", act = !isOff(st);
         T(r[1], url); T(r[2], `→ ${spec.session}:${spec.remote_port}`); PT(r[3], stL(st), st === "up" ? OK : st === "failed" ? ER : st === "stopped" ? T3 : WN);
@@ -565,7 +572,7 @@ const dv = (() => {
         if (showSb) { PE(r[9], liveS.display_name, liveS.endpoint); TG(r[9], "a", armed === `st:${liveS.endpoint}`); L(r[9], "cs"); }
         r[5].style.width = `${pct}%`; T(r[6], msg);
         const live = (eps || []).filter((e): e is Required<Pick<PluginEndpoint, "local_url">> & PluginEndpoint => Boolean(e.local_url)); H(r[7], !live.length);
-        sync(r[7], live, (e) => `${e.local_url}${e.path || ""}`, () => { const a = SP("mn el"), b = BS("c", "ol"), c = BS("", "cp"), d = BS("", "cp"); return [IT(RW(a, RL(b, c, d))), a, b, c, d] as const; }, (er, { local_url: lu, path: pt = "", kind }) => {
+        sync(r[7], live, (e) => `${e.local_url}${e.path || ""}`, () => { const a = SP("mn el"), b = BS("c", "ol"), c = BS("", "cp"), d = BS("", "cp"); return [IT(RW(a, DV("rl ag", b, c, d))), a, b, c, d] as const; }, (er, { local_url: lu, path: pt = "", kind }) => {
           const f = `${lu}${pt === "/" ? "" : pt}`, cUrl = kind === "openai" && pt === "/v1" ? `${lu}/v1/models` : f;
           T(er[1], f); D(er[2], "url", lu); L(er[2], "ou"); D(er[3], "v", f); L(er[3], "cu"); D(er[4], "v", `curl -sS '${cUrl.replace(/'/g, "'\\''")}'`); L(er[4], "cr");
         });
@@ -577,21 +584,26 @@ const dv = (() => {
 
 const setv = (() => {
   const bmP = SP(PL0), bD = B("b", "bm", "sd", { "data-v": "mock" }), bR = B("b", "bm", "rl", { "data-v": "real" });
-  const aL = DV(LS), swT = DV(TT0), swB = DV(LS), swC = DH("it", swT, swB, RL(BS("p", "swc", "cfs"), BS("", "swx", "cc")));
+  const aL = DV(LS), swT = DV(TT0), swB = DV(LS), swC = DH("it", swT, swB, DV("rl ag", BS("p", "swc", "cfs"), BS("", "swx", "cc")));
   const aId = IN(null, "ai"), aLb = IN(null, "al"), aEm = IN({ c: "ae", placeholder: "user@example.com" });
   const flds = mkFlds([...GF, ["mc", KMC, NM, { min: 1, max: 8 }], ["p2", KPA, NM, { min: 10, max: 600, step: 5 }], ["p3", KPI, NM, { min: 30, max: 3600, step: 30 }]]), form = mkFrm(flds);
   const sP = SP("mt mn el"), sCp = BS("", "cp", "cu"), lAdc = SP(), [d1, d2, d3] = S3(3, PL0), d4 = SP("mt mn el");
+  const thBtns = THS.map((v, i) => B("", "th", `th${i}`, { "data-v": v, role: "radio", [AP]: ST(themePref === v) }));
+  const thRow = RW(R(SP("kl"), "th"), DV({ c: "seg", role: "radiogroup" }, ...thBtns));
   $("v-settings").append(
-    CD(RW(R(SP(TT0), "bm"), bmP), RL(bD, bR)),
+    DV("g2",
+      CD(RW(R(SP(TT0), "bm"), bmP), DV("rl ag", bD, bR)),
+      CD(R(DV(TT0), "dc"), DV("g2 mu", RL("Colab CLI:", d1), RL(lAdc, d2), RL(R(SP(), "sk"), d3), RL(R(SP(), "pt"), d4)))
+    ),
     CD(R(DV(TT0), "acc"), R(DV(MU), "sww"), aL, swC, DV("af", aId, aLb, aEm, BS("c", "ad", "aa"))),
-    CD(R(DV(TT0), "df"), form, RW(RL(R(SP("mt"), "fl"), sP, sCp), B("b p", "sv", "ss"))),
-    CD(R(DV(TT0), "dc"), DV("g2 mu", RL("Colab CLI:", d1), RL(lAdc, d2), RL(R(SP(), "sk"), d3), RL(R(SP(), "pt"), d4)))
+    CD(R(DV(TT0), "df"), thRow, form, RW(RL(R(SP("mt"), "fl"), sP, sCp), B("b p", "sv", "ss")))
   );
   const jn = <T>(a: readonly T[] | undefined, f: (x: T) => string): string => (a || []).map(f).join(", ") || "0";
   return {
     form, aId, aLb, aEm,
     r(s: Snap): void {
       const { settings, accounts: accs = [], backend_mode: bm, settings_path: spath = "" } = s, def = settings?.defaults || {}, g = def.guard || {}, env = s.env || {}, mock = bm === "mock";
+      thBtns.forEach((b) => A(b, AP, ST(b.dataset.v === themePref)));
       PK(bmP, mock ? "dm" : "rl", mock ? WN : OK); bD.className = `b${mock ? " c" : ""}`; bR.className = `b${!mock ? " c" : ""}`;
       sync(aL, accs, (a) => a.id, () => { const l = SP(TT0), m = SP(PL0), em = SP(MT), ac = PL(OK, ""), sw = BS("", "sw"), rm = BS("d", "rm", null, { t: "×" }); return [IT(RW(RL(l, m, em, ac), RL(sw, rm))), l, m, em, ac, sw, rm] as const; }, (r, a) => {
         const { id, auth_mode: am, email } = a, act = id === actA()?.id, rmA = armed === `rm:${id}`;
@@ -643,6 +655,8 @@ const applySnap = (d: Snap | null | undefined, epk = epoch, fromCache = false): 
   if (!d || d.unchanged || epk < snapEp || (!snapFromCache && snap && epk === snapEp && d.rev != null && d.rev < snap.rev)) return;
   snap = d; snapEp = epk; snapFromCache = fromCache; snapAt = lastSync = Date.now();
   if (!fromCache) writeCachedSnap(getStorage(), d);
+  if (d.settings?.last_host_theme === "light" || d.settings?.last_host_theme === "dark") lastHostTheme = d.settings.last_host_theme;
+  if (!themeLocked && d.settings?.theme) { const nt = parseTh(d.settings.theme); if (nt !== themePref) { themePref = nt; bridge.setThemePreference?.(nt); } }
   if (d.settings?.locale && !pickedLang) lang = d.settings.locale === "en" ? "en" : ZH; renderAll();
 };
 const onSnap = (d: Partial<Snap> | null | undefined, epk: number): void => { if (d?.snapshot) applySnap(d.snapshot, epk); else if (d?.rev) applySnap(d as Snap, epk); };
@@ -714,6 +728,7 @@ ON(DC, "click", async (ev) => {
     case "au": return (auto = !auto, schedulePoll());
     case "rf": return void poll(true);
     case "lg": pickedLang = true; lang = v === "en" ? "en" : ZH; renderAll(); if (hst()) void A1(TK, "update", { patch: { locale: lang } }); return;
+    case "th": themeLocked = true; themePref = parseTh(v); bridge.setThemePreference?.(themePref); renderAll(); if (hst()) void A1(TK, "update", { patch: { theme: themePref } }); return;
     case "crg": chartIdx = +v; if (snap) ov(snap); return;
     case "gt": tab = (v as TabId) || TABS[0]; return renderAll();
     case "ol": return openLink(url);
@@ -750,10 +765,18 @@ ON(DC, "visibilitychange", () => {
     void poll(true);
   }
 });
+const persistHostTheme = (ht: "light" | "dark"): void => {
+  if (ht !== lastHostTheme) {
+    lastHostTheme = ht;
+    if (connOk) void A1(TK, "update", { patch: { last_host_theme: ht } });
+  }
+};
+bridge.onhostthemechanged = persistHostTheme;
 bridge.ontoolresult = (res) => onSnap(parseR(res as McpToolResult), epoch);
 const bootSnap = (window as Window & { __COLAB_BOOT__?: Snap }).__COLAB_BOOT__;
 const bootPick = selectBootHydration(bootSnap, readCachedSnap<Snap>(getStorage()));
 if (bootPick.snap) applySnap(bootPick.snap, epoch, bootPick.fromCache); else renderHeader();
+bridge.setThemePreference?.(themePref);
 setInterval(() => { if (!DC.hidden && (tab === "sessions" || tab === "overview") && snap?.sessions?.length) VIEWS[tab](snap); }, 1e3);
 const setDown = (): void => { failCount = 3; down = true; schedulePoll(); };
-if (emb()) bridge.connect().then(() => { if (!bridge.isConnected() || !hst()) return setDown(); connOk = true; if (bootPick.freshBoot) schedulePoll(); else if (!snap || snap.syncing || !bootPick.freshBoot) void poll(false); }).catch(setDown);
+if (emb()) bridge.connect().then(() => { if (!bridge.isConnected() || !hst()) return setDown(); connOk = true; const ht = bridge.getResolvedHostTheme?.(); if (ht) persistHostTheme(ht); if (bootPick.freshBoot) schedulePoll(); else if (!snap || snap.syncing || !bootPick.freshBoot) void poll(false); }).catch(setDown);

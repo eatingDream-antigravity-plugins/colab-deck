@@ -28,6 +28,7 @@ const EMBEDDED_PANEL_HTML: &str = include_str!("../../panel/dist/panel.html");
 
 pub struct CompiledTemplate {
     prefix: String,
+    prefix_light: String,
     suffix: String,
     has_placeholder: bool,
 }
@@ -36,12 +37,14 @@ impl CompiledTemplate {
     pub fn from_html(html: &str) -> Self {
         if let Some((prefix, suffix)) = html.split_once(BOOT_PLACEHOLDER) {
             Self {
+                prefix_light: apply_ssr_theme(prefix, "light"),
                 prefix: prefix.to_owned(),
                 suffix: suffix.to_owned(),
                 has_placeholder: true,
             }
         } else {
             Self {
+                prefix_light: apply_ssr_theme(html, "light"),
                 prefix: html.to_owned(),
                 suffix: String::new(),
                 has_placeholder: false,
@@ -50,16 +53,24 @@ impl CompiledTemplate {
     }
 
     pub fn base_html_len(&self) -> usize {
-        self.prefix.len() + self.suffix.len()
+        self.prefix.len().max(self.prefix_light.len()) + self.suffix.len()
     }
 
     pub fn render_with_boot(&self, boot_json: &str) -> String {
+        self.render_with_boot_themed(boot_json, "dark")
+    }
+
+    pub fn render_with_boot_themed(&self, boot_json: &str, eff_theme: &str) -> String {
+        let head = if eff_theme == "light" {
+            &self.prefix_light
+        } else {
+            &self.prefix
+        };
         if !self.has_placeholder {
-            return self.prefix.clone();
+            return head.clone();
         }
-        let mut out =
-            String::with_capacity(self.prefix.len() + boot_json.len() + self.suffix.len());
-        out.push_str(&self.prefix);
+        let mut out = String::with_capacity(head.len() + boot_json.len() + self.suffix.len());
+        out.push_str(head);
         out.push_str(boot_json);
         out.push_str(&self.suffix);
         out
@@ -186,6 +197,9 @@ pub fn list_resources_json() -> Value {
 pub const MAX_SSR_HTML_BYTES: usize = 65_536;
 
 fn escape_script_json(raw: &str) -> String {
+    if !raw.bytes().any(|b| matches!(b, b'<' | b'>' | b'&' | 0xE2)) {
+        return raw.to_owned();
+    }
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -239,12 +253,22 @@ fn build_ssr_boot_json(
         }
     }
     if encoded.len() > max_boot_bytes {
+        let mut changed = false;
         if let Some(runs) = snap.get_mut("plugin_runs").and_then(Value::as_array_mut) {
             for run in runs {
                 if let Some(obj) = run.as_object_mut() {
-                    obj.insert("log_tail".into(), json!([]));
+                    let has_logs = obj
+                        .get("log_tail")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    if has_logs {
+                        obj.insert("log_tail".into(), json!([]));
+                        changed = true;
+                    }
                 }
             }
+        }
+        if changed {
             trimmed = true;
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert("partial".into(), json!(true));
@@ -257,7 +281,12 @@ fn build_ssr_boot_json(
             break;
         }
         if let Some(obj) = snap.as_object_mut() {
-            if obj.contains_key(key) {
+            let non_empty = match obj.get(key) {
+                Some(Value::Array(a)) => !a.is_empty(),
+                Some(Value::Object(m)) => !m.is_empty(),
+                _ => false,
+            };
+            if non_empty {
                 obj.insert(
                     key.into(),
                     if key == "hardware_rates" {
@@ -287,6 +316,27 @@ fn build_ssr_boot_json(
     Ok(encoded)
 }
 
+fn apply_ssr_theme(html: &str, eff_theme: &str) -> String {
+    if eff_theme != "light" {
+        return html.to_owned();
+    }
+    html.replacen(
+        "style=\"background:#0B0D12;color-scheme:dark\"",
+        "data-theme=\"light\" style=\"background:#F8FAFD;color-scheme:light\"",
+        1,
+    )
+    .replacen(
+        "<meta name=\"color-scheme\" content=\"dark\">",
+        "<meta name=\"color-scheme\" content=\"light\">",
+        1,
+    )
+    .replacen(
+        "<body style=\"background:#0B0D12\">",
+        "<body style=\"background:#F8FAFD\">",
+        1,
+    )
+}
+
 pub fn read_resource_json(
     uri: &str,
     html_loader: &HtmlLoader,
@@ -298,13 +348,16 @@ pub fn read_resource_json(
         return Err(format!("unknown resource URI: {uri}"));
     }
     let template = html_loader.load()?;
+    let eff_theme = coord.cached_snapshot().effective_ssr_theme();
     let boot = if ui {
-        let budget = MAX_SSR_HTML_BYTES.saturating_sub(template.base_html_len());
+        let budget = MAX_SSR_HTML_BYTES
+            .saturating_sub(template.base_html_len())
+            .saturating_sub(32);
         build_ssr_boot_json(coord, entered, budget)?
     } else {
         "null".to_owned()
     };
-    let html = template.render_with_boot(&boot);
+    let html = template.render_with_boot_themed(&boot, eff_theme);
     let mut result = json!({
         "contents": [{
             "uri": APP_URI,
