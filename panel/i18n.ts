@@ -189,7 +189,8 @@ e.cli_error|~3CLI returned an error.|~3CLI 返回错误。
 ~6timeout|~8 didn't respond. Try again.|~8 没有响应，请重试。
 ~6init|Couldn't start the panel. Reopen it.|面板启动失败，请重新打开。
 ~6no_tools|This panel can't run actions here.|当前环境不支持面板操作。
-~6rpc|Something went wrong. Try again.|操作失败，请重试。`;
+~6rpc|Something went wrong. Try again.|操作失败，请重试。
+mr2|More|更多`;
 
 export type Locale = "en" | "zh-CN";
 
