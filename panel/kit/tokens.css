@@ -35,6 +35,7 @@
   --er: #F87171;
   --in: #6895FF;
   --tk: 14%;
+  --kit-max: 1360px;
   --sn: -apple-system, system-ui, "PingFang SC", sans-serif;
   --sf: var(--sn);
   --mn: ui-monospace, "SF Mono", Menlo, monospace;
@@ -90,6 +91,9 @@ html, body {
 .boot-frame{min-height:100vh;background:var(--bg);display:flex;flex-direction:column}
 .boot-bar{height:38px;background:var(--s1);border-bottom:1px solid var(--ln);display:flex;align-items:center;gap:8px;padding:0 12px;color:var(--t1);font:600 13px/1 var(--sn)}
 .boot-dot{width:7px;height:7px;border-radius:99px;background:var(--ac)}
+.kit-shell{width:100%;max-width:var(--kit-max,1360px);margin-inline:auto;padding:8px 10px 14px}
+@media(min-width:521px){.kit-shell{padding:12px 16px 20px}}
+@media(min-width:1025px){.kit-shell{max-width:calc(var(--kit-max,1360px) + 48px);padding:16px 24px 28px}}
 
 [hidden] {
   display: none !important;

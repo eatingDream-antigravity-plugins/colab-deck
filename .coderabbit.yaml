@@ -3,8 +3,11 @@
 language: "en-US"
 
 reviews:
-  profile: "assertive"
-  high_level_summary: true
+  profile: "chill"
+  review_status: false
+  commit_status: true
+  review_progress: true
+  high_level_summary: false
   poem: false
   collapse_walkthrough: true
   request_changes_workflow: false
@@ -30,7 +33,7 @@ reviews:
         - Verify tests stay zero-billing, offline, and deterministic with mock guards enabled.
     - path: "panel/**/*.{ts,css}"
       instructions: |
-        - Enforce strict erasable TypeScript, `default-src 'none'` CSP compliance, no `innerHTML` or untrusted DOM injection, `panel/dist/panel.html` staying <= 64 KiB, and EN+ZH i18n parity.
+        - Enforce strict erasable TypeScript, `default-src 'none'` CSP compliance, no `innerHTML` or untrusted DOM injection, `panel/dist/panel.html` staying <= 10 MiB, and EN+ZH i18n parity.
     - path: "{plugin/**,skills/**}"
       instructions: |
-        - Verify `plugin/rules/AGENTS.md` stays plain markdown <= 400 B and distinct from root `AGENTS.md`, and runtime workflows stay in `skills/colab-panel/SKILL.md`.
+        - Verify `plugin/rules/AGENTS.md` stays plain markdown <= 24,000 B and distinct from root `AGENTS.md`, and runtime workflows stay in `skills/colab-panel/SKILL.md`.

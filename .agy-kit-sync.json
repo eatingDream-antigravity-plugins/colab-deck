@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "kit": "agy-mcp-kit",
-  "kitVersion": "0.4.2",
-  "kitCommit": "096f4dba621a1ed502444b382975b81681b3c84f",
+  "kitVersion": "0.4.4",
+  "kitCommit": "35abee48a61efe9e73222fb5bc700aec1e20008f",
   "files": {
     "THIRD_PARTY_LICENSES/agy-mcp-kit-LICENSE": {
       "source": "LICENSE",
@@ -10,15 +10,15 @@
     },
     "panel/kit/bridge.ts": {
       "source": "panel/bridge.ts",
-      "sha256": "542b5aa9dd2a085c8691f4cc8da383648240c5864d4adf01d7c7a658838700a3"
+      "sha256": "4c044501c439b2ef6ffc2468a1fc756f400f87596821bfcc40d81054900772e4"
     },
     "panel/kit/guard.ts": {
       "source": "panel/guard.ts",
-      "sha256": "62db3749e9713a3fd77645606407df1dfcac31f698a4f70744e22d36175783f6"
+      "sha256": "6fd038438a0703b809bcc4c90d31e534b35ec0488dcda9e169449e0b05a98036"
     },
     "panel/kit/tokens.css": {
       "source": "panel/tokens.css",
-      "sha256": "6f8217f8efb13f9ebcc2e229e1795c1ff7c7c9afe68be1ddf18aabd7eafcdfd9"
+      "sha256": "9ced85d7b52eddd3d99a7386c8ec24ca4ecc89015656970729496c7374de95fb"
     }
   }
 }
