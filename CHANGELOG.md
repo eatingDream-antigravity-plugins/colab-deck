@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.6](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.5...v0.3.6) (2026-11-29)
+
+
+### Bug Fixes
+
+* **panel:** Clean-Slate responsive Colab Deck UI and panel-kit sync ([#28](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/28)) ([38925e6](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/38925e6dc4d928e47a10e7e949ba0e7b124bd567))
+
 ## [0.3.5](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.4...v0.3.5) (2026-11-29)
 
 
