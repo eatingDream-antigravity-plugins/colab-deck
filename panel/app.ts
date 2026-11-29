@@ -458,7 +458,7 @@ const ov = (() => {
       const { endpoint: ep = "", external_name: en, hardware: hw } = o, a = armed === `rp:${ep}`;
       T(r[1], en ? `${en} · ${accLbl(hw)}` : extLbl(hw));
       T(r[2], `${en ? "CLI" : t("bo")} · ${upTxt(o)} · ${spTxt(o)}`);
-      D(r[3], "ep", ep); TG(r[3], "d a", a); L(r[3], a ? "cs" : "stopBill");
+      D(r[3], "ep", ep); r[3].className = `${BS0} ${a ? "d a" : "d-out"}`; L(r[3], a ? "cs" : "stopBill");
     });
   };
 })();
