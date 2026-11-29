@@ -277,7 +277,7 @@ const TABS: readonly TabId[] = ["overview", "sessions", "tunnels", "deploy", "se
 const NS = "http://www.w3.org/2000/svg", CK = "checkbox", NM = "number", PW = "password", DC = document, ST = String, CT = clearTimeout;
 const CM = (x: string): string => `colab_${x}`, TS = CM("session_action"), TT = CM("tunnel_action"), TP = CM("app_plugins"), TA = CM("app_accounts"), TK = CM("app_settings"), TW = CM("app_watchdog"), LL = "llama-cpp";
 const RNG: readonly (readonly [number, string])[] = [[3600, "c1"], [21600, "c2"], [86400, "c3"], [604800, "c4"], [0, "c5"]], BNT = "bridge_no_tools", CLE = "cli_error";
-const AP = "aria-pressed", AS = "aria-selected", OK = "ok", WN = "wn", ER = "er", IN0 = "in", AC = "ac", T3 = "t3", ZH: Locale = "zh-CN", MT = "mt mn", PL0 = "pl", LS = "ls", TT0 = "tt", MU = "mu", MN0 = "mn", BS0 = "b s";
+const AP = "aria-pressed", AS = "aria-selected", OK = "ok", WN = "wn", ER = "er", IN0 = "in", AC = "ac", T3 = "t3", ZH: Locale = "zh-CN", MT = "mt", PL0 = "pl", LS = "ls", TT0 = "tt", MU = "mu", MN0 = "mn", BS0 = "b s";
 const $ = (i: string): HTMLElement => DC.getElementById(i)!, Q = <E extends Element = Element>(s: string, r: ParentNode = DC): E | null => r.querySelector<E>(s), QA = <E extends Element = Element>(s: string, r: ParentNode = DC): NodeListOf<E> => r.querySelectorAll<E>(s), ON = <K extends keyof DocumentEventMap>(e: Document, k: K, f: (ev: DocumentEventMap[K]) => void): void => e.addEventListener(k, f);
 const OA = Object.assign, OE = Object.entries, M = Math, MR = M.round, MX = M.max, MN = M.min, NF = Number.isFinite, NI = Number.isInteger;
 const isOff = (s: string | undefined): boolean => s === "stopped" || s === "failed";
@@ -307,7 +307,7 @@ function E<K extends keyof HTMLElementTagNameMap>(tag: K, a?: ElemAttrs, ...ks: 
   for (const c of ks) if (c != null && c !== false) n.append(typeof c === "object" ? c : ST(c));
   return n;
 }
-const DV = (c?: ElemAttrs, ...k: ElemChild[]): HTMLDivElement => E("div", c, ...k), DH = (c: string, ...k: ElemChild[]): HTMLDivElement => DV({ c, h: 1 }, ...k), CD = (...k: ElemChild[]): HTMLDivElement => DV("cd", ...k), CK0 = (k: string, ...c: ElemChild[]): HTMLDivElement => DV({ c: "cd", "data-k": k, h: 1 }, ...c), RW = (...k: ElemChild[]): HTMLDivElement => DV("rw", ...k), RL = (...k: ElemChild[]): HTMLDivElement => DV("rl", ...k), IT = (...k: ElemChild[]): HTMLDivElement => DV("it", ...k);
+const DV = (c?: ElemAttrs, ...k: ElemChild[]): HTMLDivElement => E("div", c, ...k), DH = (c: string, ...k: ElemChild[]): HTMLDivElement => DV({ c, h: 1 }, ...k), CD = (...k: ElemChild[]): HTMLDivElement => DV("cd", ...k), CK0 = (k: string, ...c: ElemChild[]): HTMLDivElement => DV({ c: "cd", "data-k": k, h: 1 }, ...c), RW = (...k: ElemChild[]): HTMLDivElement => DV("rw", ...k), RL = (...k: ElemChild[]): HTMLDivElement => DV("rl", ...k), IT = (...k: ElemChild[]): HTMLDivElement => DV("hr-row", ...k);
 const SP = (c?: string, x?: string): HTMLSpanElement => E("span", x ? { c, t: x } : c), S3 = (n: number, c?: string): HTMLSpanElement[] => Array.from({ length: n }, () => SP(c)), PL = (k: string, x: string, h?: number): HTMLSpanElement => E("span", { c: PL0, "data-k": k, t: x, h });
 const IN = (o?: ElemAttrs, ph?: string): HTMLInputElement => { const n = E("input", o); return ph ? R(n, ph, "placeholder") : n; }, LB = (k?: string): HTMLLabelElement => { const n = E("label", "kl"); return k ? R(n, k) : n; };
 const SL = (o?: ElemAttrs, ...k: ElemChild[]): HTMLSelectElement => E("select", o, ...k), OP = (v?: string, x?: string): HTMLOptionElement => E("option", v != null ? { v, t: x } : null);
@@ -345,7 +345,7 @@ const parseTh = (v: unknown): ThemePreference => (v === "light" || v === "dark" 
 let snap: Snap | null = null, snapAt = Date.now(), lastSync = 0, snapFromCache = false, tab: TabId = TABS[0], lang: Locale = ZH, pickedLang = false, chartIdx = 2;
 let themePref: ThemePreference = "system", lastHostTheme: "light" | "dark" = "dark", themeLocked = false;
 let auto = true, busy = false, pollT: ReturnType<typeof setTimeout> | null = null, delayMs = 4e3, ewmaRttMs = 0, pollSeq = 0, failCount = 0, down = false, connOk = false, epoch = 0, snapEp = -1;
-let armed: string | null = null, swPrev: { id: string; data: SwitchPreviewData } | null = null, hfModels: HfModel[] = [], hfFit: HfFitResult | null = null, selPlg = LL, builtPlg: string | null = null, selRepo = "unsloth/Qwen3-32B-GGUF";
+let armed: string | null = null, newSessOpen = false, swPrev: { id: string; data: SwitchPreviewData } | null = null, hfModels: HfModel[] = [], hfFit: HfFitResult | null = null, selPlg = LL, builtPlg: string | null = null, selRepo = "unsloth/Qwen3-32B-GGUF";
 let bnr: BannerState | null = null, bnrRaw = false, dimErr: string | null = null, fbT: ReturnType<typeof setTimeout> | undefined;
 
 const bridge = App({ name: "colab-mcp", version: "0.2.3" }), hst = (): boolean => bridge.hasServerTools(), emb = (): boolean => !!(window.parent && window.parent !== window), actA = (): Account | null | undefined => snap?.active_account;
@@ -410,18 +410,18 @@ function mkPsCard(): [HTMLDivElement, (ps: PendingStop[], ss?: Session[]) => voi
 }
 
 const ov = (() => {
-  const cs = ["bl", "br", "rt", "cg"].map((k) => { const v = DV("hv"), s = DV("hm el"); return [DV("hc", R(DV("kl"), k), v, s), v, s] as const; });
+  const cs = ["bl", "br", "rt", "cg"].map((k, i) => { const v = DV(i === 0 ? "hv hv-xl" : "hv"), s = DV("hm el"); return [DV("hc", R(DV("kl"), k), v, s), v, s] as const; });
   const [bN, rN, rtN, gT] = S3(4), [rtD, gD] = S3(2, "sd"), bU = E("small", { t: "CU" }), bS = R(PL(WN, "", 1), "sl"), rU = E("small", { t: "CU/h" });
   cs[0][1].append(bN, bU, bS); cs[1][1].append(rN, rU); cs[2][1].append(rtD, rtN); cs[3][1].className = "hvs"; cs[3][1].append(gD, gT);
   const suC = CK0(WN, RW(RL(R(DV(TT0), "st0"), R(DV(MU), "sh0")), BS("c", "gt", "t.settings", { "data-v": "settings" }))), [psEl, psR] = mkPsCard();
-  const spD = SP(MT), rBtns = RNG.map(([, k], i) => R(E("button", { "data-a": "crg", "data-v": i, [AP]: ST(i === chartIdx) }), k));
+  const spD = SP(MT), spTitle = SP("kl"), rBtns = RNG.map(([, k], i) => R(E("button", { "data-a": "crg", "data-v": i, [AP]: ST(i === chartIdx) }), k));
   const ys = S3(3), xs = S3(3), yCol = DV("cy", ...ys), area = S("path", { fill: "var(--as)", stroke: "none" }), poly = S("polyline", { stroke: "var(--ac)", "stroke-width": "2", "vector-effect": "non-scaling-stroke" }), tip = S("title");
   const svg = S("svg", { class: "sp", viewBox: "0 0 320 68", preserveAspectRatio: "none" }, S("path", { d: "M0 6H320M0 34H320M0 62H320", stroke: "var(--l2)", "vector-effect": "non-scaling-stroke" }), area, poly, tip);
-  const spEmp = R(DH("ce"), "ce"), xRow = DV("cx", ...xs), spC = DH("cd", RW(RL(R(SP("kl"), "bt"), spD), DV("seg", ...rBtns)), DV("cg", yCol, DV("ov", svg, spEmp), xRow));
+  const spEmp = R(DH("ce"), "ce"), xRow = DV("cx", ...xs), spC = DH("cd", RW(RL(spTitle, spD), DV("seg", ...rBtns)), DV("cg", yCol, DV("ov", svg, spEmp), xRow));
   const wL = DV(LS), wC = CK0(WN, R(DV(TT0), "gw"), wL), oL = DV(LS), oC = CK0(WN, R(DV(TT0), "ot"), R(DV(MU), "od"), oL);
-  const qaC = CD(R(DV(TT0), "qa"), DV("rl ag", ...[["b p", "sessions", "ng"], ["b c", "deploy", "dg"], ["b", "tunnels", "fw"]].map(([c, v, k]) => B(c, "gt", k, { "data-v": v }))));
-  const ovPair = DV("g2", spC, qaC);
-  $("v-overview").append(DV("cd hero", DV("hg", ...cs.map((c) => c[0]))), suC, psEl, ovPair, wC, oC);
+  const ovMore = E("details", { c: "more more-s" }, E("summary", null, R(SP(), "mr2"), " ▾"), DV("more-pop", B("b", "gt", "fw", { "data-v": "tunnels" })));
+  const ovActs = DV("ov-acts", SP(), RL(B("b p", "ng0", "ng"), B("b", "gt", "dg", { "data-v": "deploy" }), ovMore));
+  $("v-overview").append(ovActs, DV("cd hero", DV("hg", ...cs.map((c) => c[0]))), suC, psEl, spC, wC, oC);
 
   return (s: Snap): void => {
     const { usage: u, sessions: ss = [], pending_stops: pss = [], syncing: sy, backend_mode: bm, balance_history: bh = [] } = s, env = s.env || {};
@@ -435,15 +435,16 @@ const ov = (() => {
     psR(pss, ss);
 
     const ch = projectChart(bh, RNG[chartIdx][0], nowS());
-    H(spC, !ch.visible); TG(ovPair, "g2", ch.visible);
+    H(spC, !ch.visible);
     if (ch.visible) {
+      T(spTitle, `${t("bt")} (CU)`);
       rBtns.forEach((b, i) => A(b, AP, ST(i === chartIdx)));
       [svg, yCol, xRow].forEach((n) => H(n, ch.sparse)); H(spEmp, !ch.sparse);
-      if (ch.sparse) T(spD, "CU");
+      if (ch.sparse) T(spD, "");
       else {
         const { delta, maxV, minV, coords, tMin, tMax } = ch;
         T(spD, `${delta > 0.005 ? "+" : ""}${fmtCu(delta)} CU`);
-        [`${fmtCu(maxV)} CU`, fmtCu((maxV + minV) / 2), `${fmtCu(minV)} CU`].forEach((v, i) => T(ys[i], v));
+        [MR(maxV), MR((maxV + minV) / 2), MR(minV)].forEach((v, i) => T(ys[i], v.toLocaleString("en-US")));
         const pts = coords.map((c) => `${c.x},${c.y}`).join(" "), first = coords[0], last = coords[coords.length - 1];
         A(poly, "points", pts); A(area, "d", `M${first.x},62 L${pts} L${last.x},62 Z`); T(tip, `${fmtTick(last.at, false)} · ${fmtCu(last.v)} CU`);
         const isL = tMax - tMin > 129600;
@@ -451,12 +452,13 @@ const ov = (() => {
       }
     }
     H(wC, !wrn.length);
-    if (wrn.length) sync(wL, wrn, (w) => w.endpoint || w.display_name || "", () => { const a = SP(MN0), b = SP(MU); return [RW(a, b), a, b] as const; }, (r, w) => { T(r[1], sName(w)); T(r[2], (w.guard_decision?.concerns || []).map(fmtWarn).join(" · ")); });
+    if (wrn.length) sync(wL, wrn, (w) => w.endpoint || w.display_name || "", () => { const a = SP("tt"), b = SP(MU); return [IT(RW(a, b)), a, b] as const; }, (r, w) => { T(r[1], sName(w)); T(r[2], (w.guard_decision?.concerns || []).map(fmtWarn).join(" · ")); });
     H(oC, !orp.length);
-    if (orp.length) sync(oL, orp, (o) => o.endpoint || "", () => { const a = PL(WN, ""), b = SP(MN0), c = SP(MT), d = BS("d", "rp"); return [IT(RW(RL(a, b, c), d)), b, c, d, a] as const; }, (r, o) => {
+    if (orp.length) sync(oL, orp, (o) => o.endpoint || "", () => { const a = SP(TT0), b = SP(MT), c = BS("d-out", "rp"); return [IT(RW(RL(a, b), c)), a, b, c] as const; }, (r, o) => {
       const { endpoint: ep = "", external_name: en, hardware: hw } = o, a = armed === `rp:${ep}`;
-      T(r[4], en ? "CLI" : t("bo")); T(r[1], en ? `${en} · ${accLbl(hw)}` : extLbl(hw));
-      T(r[2], `${upTxt(o)} · ${spTxt(o)}`); D(r[3], "ep", ep); TG(r[3], "a", a); L(r[3], a ? "cs" : "stopBill");
+      T(r[1], en ? `${en} · ${accLbl(hw)}` : extLbl(hw));
+      T(r[2], `${en ? "CLI" : t("bo")} · ${upTxt(o)} · ${spTxt(o)}`);
+      D(r[3], "ep", ep); r[3].className = `${BS0} ${a ? "d a" : "d-out"}`; L(r[3], a ? "cs" : "stopBill");
     });
   };
 })();
@@ -465,39 +467,49 @@ const sv = (() => {
   const flds = mkFlds([GF[0], ["mv", "min_vram_mib", NM, { min: 0, step: 1e3, placeholder: "70000" }], ...GF.slice(1), ["sn", "name", "txt", null, "an"], ["hm", "high_mem", "chk"]]);
   const updHint = (): void => { const a = flds[0][1].value, nh = NO_HM.has(a), hm = flds[7][1] as HTMLInputElement; hm.disabled = nh; if (nh) hm.checked = false; const rt = rateTxt(a, hm.checked); T(hint, `${rt ? `${rt} · ` : ""}${t(a === "A100" ? "p1" : "pd")}`); };
   const form = mkFrm(flds, updHint), hint = SP("mt"), [psEl, psR] = mkPsCard(), jL = DH(LS), emp = mkEmp("nos"), sL = DV(LS), eL = DV(LS), eC = DH("cd", R(DV(TT0), "ed"), eL);
-  $("v-sessions").append(CD(R(DV(TT0), "ns"), form, RW(hint, B("b p", "pv", "sv"))), psEl, jL, emp, sL, eC);
+  const newBtn = B("b p", "tns", "ns"), newCard = DH("cd", R(DV(TT0), "ns"), form, RW(hint, B("b p", "pv", "sv")));
+  $("v-sessions").append(RW(SP(), newBtn), newCard, psEl, jL, emp, sL, eC);
 
   return {
     form,
     r(s: Snap): void {
       const { settings, sessions: ss = [], provision_jobs: pjs = [], ended_sessions: ended = [], pending_stops: pss = [] } = s, def = settings?.defaults || {}, g = def.guard || {}, jobs = pjs.filter((j) => !j.done || j.error);
       if (!form._d) { [def.accelerator || "G4", def.min_vram_mib || "", ...gd(g)].forEach((v, i) => (flds[i][1].value = ST(v))); (flds[7][1] as HTMLInputElement).checked = !!(def.high_mem && !NO_HM.has(def.accelerator || "")); }
-      updHint(); psR(pss, ss); H(jL, !jobs.length);
-      sync(jL, jobs, (j) => j.job_id, () => { const a = PL(AC, ""), b = SP(MN0), c = DV(MU), d = BS("d", "cv"); return [CD(RW(RL(a, b), d), c), b, c, d, a] as const; }, (r, j) => {
+      H(newCard, !newSessOpen); updHint(); psR(pss, ss); H(jL, !jobs.length);
+      sync(jL, jobs, (j) => j.job_id, () => { const a = PL(AC, ""), b = SP(TT0), c = DV(MU), d = BS("d-out", "cv"); return [CD(RW(RL(a, b), d), c), b, c, d, a] as const; }, (r, j) => {
         PT(r[4], stL(j.error ? "failed" : "starting"), j.error ? ER : AC); T(r[1], `${j.name} (${accLbl(j.accelerator)})`); T(r[2], j.last_status || (j.error ? t("e.cli_error") : "")); D(r[3], "id", j.job_id); L(r[3], "cc"); H(r[3], j.done);
       });
       HE(emp, sL, ss.length);
       sync(sL, ss, (x) => x.endpoint || x.display_name || "", () => {
-        const nm = SP("tt mn"), [hw, wd] = S3(2, PL0), stp = BS("d", ""), dsc = DV(MU), [up, rt, sp] = S3(3), bs = ["we", "", "qf", "ou", "rk"].map((a) => BS("", a)), acts = DV("rl ag", ...bs);
-        return [CD(RW(RL(nm, hw, wd), stp), dsc, DV("rw mt mn", up, rt, sp), acts), nm, hw, wd, stp, dsc, up, rt, sp, acts, bs[0], bs[1], bs[2], bs[3], bs[4]] as const;
+        const nm = SP(TT0), stp = BS("d-out", ""), oc = BS("", "ou"), more = E("details", { c: "more more-s" }), sum = E("summary", null), pop = DV("more-pop");
+        const bs = ["we", "", "qf", "rk"].map((a) => B("b", a)); pop.append(...bs); more.append(sum, pop);
+        const dscT = SP(MT), dscId = E("code", "mn"), dsc = DV(MU, dscT, " · ", dscId);
+        const mkSt = () => { const lb = SP("sess-st-lb"), vl = SP("sess-st-v"); return [DV("sess-st", lb, vl), lb, vl] as const; };
+        const [uEl, uLb, uV] = mkSt(), [rEl, rLb, rV] = mkSt(), [sEl, sLb, sV] = mkSt();
+        const acts = DV("rl", oc, more, stp);
+        return [CD(RW(nm, acts), dsc, DV("sess-stats", uEl, rEl, sEl)), nm, stp, oc, more, dscT, dscId, uLb, uV, rLb, rV, sLb, sV, bs[0], bs[1], bs[2], bs[3], sum] as const;
       }, (r, x) => {
         const { display_name: dn = "", endpoint: ep = "", hardware: hw, watchdog: wd, is_orphan: orp, shape, gpu, vram_mib: vm, rate_cu_per_hour: rph, rate_measured: rm0, pending_stop: ps0, state: st0, external_name: en } = x;
         const k = ep || dn, a = armed === `${orp ? "rp" : "st"}:${k}`, ps = ps0 || st0 === "pending_stop";
-        A(r[0], "data-k", orp || ps || !wd?.armed ? WN : null); T(r[1], sName(x)); PT(r[2], accLbl(hw), ps || orp ? WN : OK);
-        if (ps) PK(r[3], "ps", WN); else if (orp) PK(r[3], en ? "ec" : "bo", WN); else { const rm = liveRem(wd); PT(r[3], wd?.armed ? (rm != null ? `${t("ar")} · ${dur(rm)}` : t("ar")) : t("un"), wd?.armed ? OK : WN); }
-        D(r[4], "a", orp ? "rp" : "st"); PE(r[4], dn, ep); TG(r[4], "a", a); L(r[4], a ? "cs" : "stopBill");
+        A(r[0], "data-k", orp || ps || !wd?.armed ? WN : null); T(r[1], sName(x)); T(r[17], `${t("mr2")} ▾`);
+        D(r[2], "a", orp ? "rp" : "st"); PE(r[2], dn, ep); r[2].className = `${BS0} ${a ? "d a" : "d-out"}`; L(r[2], a ? "cs" : "stopBill");
+        PE(r[3], dn, ep); L(r[3], "oc"); H(r[3], orp); H(r[4], orp);
         const shp = /high/i.test(shape || "") ? t("hm") : /standard/i.test(shape || "") ? t("std") : shape;
-        T(r[5], [accLbl(hw), gpu, vm ? `${MR(vm / 1024)} GB` : null, shp, ep].filter(Boolean).join(" · "));
-        T(r[6], upTxt(x)); T(r[7], rph != null ? `${rm0 ? "" : "≈ "}${fmtCu(rph)} CU/h` : t("uk")); T(r[8], spTxt(x)); H(r[9], orp);
+        const wdTxt = ps ? t("ps") : orp ? t(en ? "ec" : "bo") : wd?.armed ? (liveRem(wd) != null ? (lang === ZH ? `${dur(liveRem(wd))}后自动停止` : `${dur(liveRem(wd))} auto-stop`) : t("ar")) : t("un");
+        T(r[5], [gpu || accLbl(hw), vm ? `${MR(vm / 1024)} GB` : null, shp, wdTxt].filter(Boolean).join(" · "));
+        T(r[6], ep); H(r[6], !ep);
+        T(r[7], t("up")); T(r[8], (() => { const d = dur(liveUp(x)); return x.start_source === "first_seen" ? (lang === ZH ? `${d}以上` : `${d}+`) : d; })());
+        T(r[9], t("br")); T(r[10], rph != null ? `${rm0 ? "" : "≈ "}${fmtCu(rph)} CU/h` : t("uk"));
+        T(r[11], t("sp")); T(r[12], x.spend_cu != null ? `${x.spend_estimated ? "≈ " : ""}${fmtCu(x.spend_cu)} CU` : "—");
         if (!orp) {
           const wA = armed === `wd:${k}`, rkA = armed === `rk:${k}`;
-          D(r[11], "a", wd?.armed ? "wc" : "wa"); r[11].className = `${BS0}${wd?.armed && wA ? " d a" : ""}`; r[14].className = `${BS0}${rkA ? " d a" : ""}`;
-          ["e2", wd?.armed ? (wA ? "cfw" : "cw") : "aw", "fw", "oc", rkA ? "cfrk" : "rk"].forEach((lk, i) => { const btn = r[(10 + i) as 10 | 11 | 12 | 13 | 14]; PE(btn, dn, ep); L(btn, lk); });
+          D(r[14], "a", wd?.armed ? "wc" : "wa"); r[14].className = `b${wd?.armed && wA ? " d a" : ""}`; r[16].className = `b${rkA ? " d a" : ""}`;
+          ["e2", wd?.armed ? (wA ? "cfw" : "cw") : "aw", "fw", rkA ? "cfrk" : "rk"].forEach((lk, i) => { const btn = r[(13 + i) as 13 | 14 | 15 | 16]; PE(btn, dn, ep); L(btn, lk); });
         }
       });
       H(eC, !ended.length);
-      if (ended.length) sync(eL, ended.slice(0, 10), (e, i) => `${e.name}:${e.ended_at_epoch}:${i}`, () => { const a = SP(MN0), b = SP(PL0), c = SP(MT); return [IT(RW(RL(a, b), c)), a, b, c] as const; }, (r, { name: n, hardware: h, stop_reason: sr, duration_secs: ds0, spend_cu: sc }) => {
-        T(r[1], isUnk(n) ? extLbl(h) : `${n} (${accLbl(h)})`); PT(r[2], stL(sr || "stopped"), T3); T(r[3], `${dur(ds0)} · ${sc != null ? `${fmtCu(sc)} CU` : "—"}`);
+      if (ended.length) sync(eL, ended.slice(0, 10), (e, i) => `${e.name}:${e.ended_at_epoch}:${i}`, () => { const a = SP(TT0), b = SP(MT), c = SP(MT); return [IT(RW(RL(a, b), c)), a, b, c] as const; }, (r, { name: n, hardware: h, stop_reason: sr, duration_secs: ds0, spend_cu: sc }) => {
+        T(r[1], isUnk(n) ? extLbl(h) : `${n} (${accLbl(h)})`); T(r[2], stL(sr || "stopped")); T(r[3], `${dur(ds0)} · ${sc != null ? `${fmtCu(sc)} CU` : "—"}`);
       });
     },
   };
@@ -531,7 +543,7 @@ const dv = (() => {
   const pN = SP(TT0), pI = PL(IN0, ""), pS = SL({ style: "width:auto" }), pD = DV(MU);
   pS.onchange = () => { selPlg = pS.value; if (snap) dv.r(snap); };
   const hfQ = IN({ c: "f1", v: selRepo, placeholder: selRepo }), hfM = DH(LS);
-  const fitR = SP(MN0), fitP = RL(), fitB = DH("it", RW(fitR, fitP)), hfW = DH(LS, DV("hr"), RW(hfQ, BS("c", "hs", "sr"), BS("", "hi", "in")), hfM, fitB), fD = E("form", "fg");
+  const fitR = SP(MN0), fitP = RL(), fitB = DH("hr-row", RW(fitR, fitP)), hfW = DH(LS, DV("hr"), RW(hfQ, BS("c", "hs", "sr"), BS("", "hi", "in")), hfM, fitB), fD = E("form", "fg");
   const dRt = SP(MT), tokIn = IN({ type: PW, c: "f1" }, "ht"), tokP = R(PL(OK, "", 1), "hs"), emp = mkEmp("nor"), rL = DV(LS), srcIn = IN("f1", "pl");
   $("v-deploy").append(CD(RW(RL(pN, pI), pS), pD, hfW, fD, RW(DV("rl f1", tokIn, BS("", "tk", "st"), tokP, dRt), B("b p", "dp", "dp"))), emp, rL, CD(R(DV(TT0), "ip"), RW(srcIn, BS("c", "ip", "ib"))));
   let depFlds: [HTMLLabelElement, string | PluginInput, HTMLSelectElement | HTMLInputElement | null][] = [], tSel: HTMLSelectElement | null = null, aSel: HTMLSelectElement | null = null, sofCk: HTMLInputElement | null = null;
@@ -584,7 +596,7 @@ const dv = (() => {
 
 const setv = (() => {
   const bmP = SP(PL0), bD = B("b", "bm", "sd", { "data-v": "mock" }), bR = B("b", "bm", "rl", { "data-v": "real" });
-  const aL = DV(LS), swT = DV(TT0), swB = DV(LS), swC = DH("it", swT, swB, DV("rl ag", BS("p", "swc", "cfs"), BS("", "swx", "cc")));
+  const aL = DV(LS), swT = DV(TT0), swB = DV(LS), swC = DH("hr-row", swT, swB, DV("rl ag", BS("p", "swc", "cfs"), BS("", "swx", "cc")));
   const aId = IN(null, "ai"), aLb = IN(null, "al"), aEm = IN({ c: "ae", placeholder: "user@example.com" });
   const flds = mkFlds([...GF, ["mc", KMC, NM, { min: 1, max: 8 }], ["p2", KPA, NM, { min: 10, max: 600, step: 5 }], ["p3", KPI, NM, { min: 30, max: 3600, step: 30 }]]), form = mkFrm(flds);
   const sP = SP("mt mn el"), sCp = BS("", "cp", "cu"), lAdc = SP(), [d1, d2, d3] = S3(3, PL0), d4 = SP("mt mn el");
@@ -638,7 +650,10 @@ function renderHeader(): void {
   A(DC.documentElement, "lang", lang); D($("app"), "ps", ps ? "1" : "0");
   for (const [n, k, a] of I18) if (a) A(n, a, t(k)); else L(n, k);
   K($("d0"), s?.last_error ? ER : down || ps ? WN : ss.length ? OK : T3);
-  PT($("m0"), mock ? t("dm") : (aa?.auth_mode === "oauth2" ? "OAuth2" : t("gs")), mock ? WN : IN0); T($("s0"), aa?.email || accName(aa) || "");
+  const signedIn = !mock && !!(aa?.email || aa?.auth_mode === "oauth2" || s?.env?.adc_file_present);
+  H($("m0"), signedIn); H($("s0"), !signedIn);
+  if (!signedIn) T($("m0"), mock ? t("dm") : t("gs"));
+  else T($("s0"), aa?.email || accName(aa) || "Google");
   TG(ab, "on", auto && !down); T($("al"), auto ? `${t("au")} · ${dur(MR(delayMs / 1e3))}` : t("pa"));
   if (lastSync) A(ab, "title", t("ud", { t: new Date(lastSync).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }));
   QA<HTMLElement>('[data-a="lg"]').forEach((b) => A(b, AP, ST(b.dataset.v === lang)));
@@ -731,6 +746,8 @@ ON(DC, "click", async (ev) => {
     case "th": themeLocked = true; themePref = parseTh(v); bridge.setThemePreference?.(themePref); renderAll(); if (hst()) void A1(TK, "update", { patch: { theme: themePref } }); return;
     case "crg": chartIdx = +v; if (snap) ov(snap); return;
     case "gt": tab = (v as TabId) || TABS[0]; return renderAll();
+    case "ng0": newSessOpen = true; tab = "sessions"; return renderAll();
+    case "tns": newSessOpen = !newSessOpen; return renderAll();
     case "ol": return openLink(url);
     case "cp": try { await navigator.clipboard.writeText(v || ""); flash(t("cp")); } catch { flash(v || ""); } return;
     case "qf": tab = "tunnels"; renderAll(); if (name) tv.sel.value = name; return;
