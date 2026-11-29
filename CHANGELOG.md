@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.7](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.6...v0.3.7) (2026-11-29)
+
+
+### Bug Fixes
+
+* **panel:** stretch 2-column settings grid cards to identical row height ([#30](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/30)) ([5e9260b](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/5e9260b2f0da05a3d087f2af4dae50cdfaecff74))
+
 ## [0.3.6](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.5...v0.3.6) (2026-11-29)
 
 
