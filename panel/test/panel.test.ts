@@ -252,3 +252,11 @@ test("fresh-boot poll coalescing, RTT EWMA backoff, and document.hidden pause", 
   assert.equal(canSchedulePoll(true, false, true, true, true), false);
   assert.equal(canSchedulePoll(true, false, true, false, true), true);
 });
+
+test("2-column .g2 grid stretches paired cards to identical row height without align-items:start", () => {
+  const stylesCss = fs.readFileSync(path.join(panelDir, "styles.css"), "utf8");
+  const gridRule = stylesCss.match(/@media \(min-width:580px\)\{\.g2\{[^}]*\}/)?.[0] || "";
+  assert.ok(gridRule.includes("grid-template-columns:repeat(2,minmax(0,1fr))"));
+  assert.equal(gridRule.includes("align-items:start"), false, ".g2 must not set align-items:start");
+  assert.ok(stylesCss.includes(".g2>.cd{height:100%;display:flex;flex-direction:column;justify-content:space-between}"));
+});
