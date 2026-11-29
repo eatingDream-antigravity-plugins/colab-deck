@@ -77,7 +77,7 @@ fn mcp_static_resource_delta_poll_and_full_mock_lifecycle() {
         .count();
     assert_eq!(app_only_count, 5);
 
-    // 3. The UI resource URI injects a redacted SSR boot payload <= 64 KiB.
+    // 3. The UI resource URI injects a redacted SSR boot payload <= 10 MiB SEP-1865 limit.
     let res = rpc(
         &mut connection,
         &coord,
@@ -91,7 +91,7 @@ fn mcp_static_resource_delta_poll_and_full_mock_lifecycle() {
         !html.contains("/*__COLAB_MCP_BOOT__*/"),
         "the static resource must replace its boot placeholder"
     );
-    assert!(html.len() <= 65_536);
+    assert!(html.len() <= 10_485_760);
     let (_, after_boot) = html
         .split_once("window.__COLAB_BOOT__=[")
         .expect("SSR boot prefix");
@@ -748,8 +748,8 @@ fn html_override_fails_explicitly_and_detects_replacement() {
     assert!(error().contains("empty"));
     fs::write(&path, "<html>missing the placeholder</html>").unwrap();
     assert!(error().contains("placeholder"));
-    fs::write(&path, vec![b'x'; 1_048_577]).unwrap();
-    assert!(error().contains("1 MiB"));
+    fs::write(&path, vec![b'x'; 10 * 1024 * 1024 + 1]).unwrap();
+    assert!(error().contains("10 MiB"));
     fs::write(&path, [0xff]).unwrap();
     assert!(error().contains("UTF-8"));
     fs::write(&path, "<script>let boot=/*__COLAB_MCP_BOOT__*/</script>A").unwrap();
@@ -1700,7 +1700,7 @@ fn ssr_boot_redaction_escaping_size_budget_and_warm_read_latency() {
     assert!(non_ui_html.contains("__COLAB_BOOT__=[null][0]"));
     assert!(!non_ui_html.contains("c-g4-train"));
 
-    // UI connection receives SSR boot <= 65_536 B, redacted & escaped, in <2ms warm read.
+    // UI connection receives SSR boot <= 10 MiB SEP-1865 limit, redacted & escaped, in <2ms warm read.
     let mut ui_conn = init_connection(
         "2025-11-25",
         json!({"io.modelcontextprotocol/ui":{"mimeTypes":[APP_MIME]}}),
@@ -1727,8 +1727,8 @@ fn ssr_boot_redaction_escaping_size_budget_and_warm_read_latency() {
     let elapsed = t0.elapsed();
     let ui_html = ui_res["result"]["contents"][0]["text"].as_str().unwrap();
     assert!(
-        ui_html.len() <= 65_536,
-        "SSR HTML {} B > 65536",
+        ui_html.len() <= 10_485_760,
+        "SSR HTML {} B > 10485760",
         ui_html.len()
     );
     assert!(!ui_html.contains(&synthetic));
@@ -1741,7 +1741,7 @@ fn ssr_boot_redaction_escaping_size_budget_and_warm_read_latency() {
 
     // Override template with tight budget trims balance_history and marks partial: true
     let tight_path = dir.path().join("tight.html");
-    let pad = "x".repeat(61_000);
+    let pad = "x".repeat(10 * 1024 * 1024 - 4_500);
     fs::write(
         &tight_path,
         format!("<script>window.__COLAB_BOOT__=[/*__COLAB_MCP_BOOT__*/][0];</script><!--{pad}-->"),
@@ -1764,7 +1764,7 @@ fn ssr_boot_redaction_escaping_size_budget_and_warm_read_latency() {
         json!({ "uri": APP_URI }),
     );
     let tight_html = tight_res["result"]["contents"][0]["text"].as_str().unwrap();
-    assert!(tight_html.len() <= 65_536);
+    assert!(tight_html.len() <= 10_485_760);
     let (_, after) = tight_html.split_once("window.__COLAB_BOOT__=[").unwrap();
     let (tight_raw, _) = after.split_once("][0];").unwrap();
     let tight_boot: Value = serde_json::from_str(tight_raw).unwrap();

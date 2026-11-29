@@ -79,7 +79,7 @@ impl CompiledTemplate {
     }
 }
 
-const MAX_HTML_BYTES: u64 = 1024 * 1024;
+const MAX_HTML_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 struct FileStamp {
@@ -159,7 +159,7 @@ impl HtmlLoader {
             cache.as_ref().map(|(key, _)| key.clone())
         };
         if observed.len > MAX_HTML_BYTES {
-            return Err(fail("exceeds the 1 MiB limit"));
+            return Err(fail("exceeds the 10 MiB limit"));
         }
         let file = File::open(path).map_err(|e| fail(&format!("cannot open file: {e}")))?;
         let from_open = stamp(file.metadata().map_err(|e| fail(&e.to_string()))?)?;
@@ -171,7 +171,7 @@ impl HtmlLoader {
             .read_to_string(&mut html)
             .map_err(|e| fail(&format!("cannot read UTF-8 HTML: {e}")))?;
         if html.len() as u64 > MAX_HTML_BYTES {
-            return Err(fail("exceeds the 1 MiB limit"));
+            return Err(fail("exceeds the 10 MiB limit"));
         }
         if html.trim().is_empty() {
             return Err(fail("file is empty"));
@@ -208,7 +208,7 @@ pub fn list_resources_json() -> Value {
     })
 }
 
-pub const MAX_SSR_HTML_BYTES: usize = 65_536;
+pub const MAX_SSR_HTML_BYTES: usize = 10 * 1024 * 1024;
 
 fn escape_script_json(raw: &str) -> String {
     if !raw.bytes().any(|b| matches!(b, b'<' | b'>' | b'&' | 0xE2)) {
