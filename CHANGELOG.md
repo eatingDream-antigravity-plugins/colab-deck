@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.5](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.4...v0.3.5) (2026-11-29)
+
+
+### Bug Fixes
+
+* **panel:** responsive wide layout, visibility-change error clear fix, and panel-kit v0.4.4 ([#26](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/26)) ([324e89b](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/324e89b8f9b7451cff16110c50eaea990cf39452))
+
 ## [0.3.4](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.3...v0.3.4) (2026-11-28)
 
 
