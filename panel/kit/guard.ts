@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Shared Panel QA Gate enforcing Lucid Indigo theme tokens, CSP/size bounds, and i18n parity.
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -121,32 +122,28 @@ function hasBootFrameInAppRoot(htmlNoComments: string): boolean {
 }
 
 function validateInlineScriptSyntax(jsBody: string, isModule: boolean): string | null {
+  if (!isModule) {
+    try {
+      // Parse-only top-level script validation without executing the script body.
+      new vm.Script(jsBody);
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  }
   try {
-    // Parse-only top-level script validation without executing the script body.
-    new vm.Script(isModule ? `"use strict";\n${jsBody}` : jsBody);
+    execFileSync(process.execPath, ["--input-type=module", "--check"], {
+      input: jsBody,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     return null;
   } catch (err) {
-    const primaryMsg = err instanceof Error ? err.message : String(err);
-    if (
-      isModule &&
-      /(?:await is only valid in async functions|Unexpected token ['"]?export\b)/.test(primaryMsg)
-    ) {
-      const withoutExports = jsBody
-        .replace(/\bexport\s*\{[^}]*\}\s*;?/g, ";")
-        .replace(/\bexport\s+default\b/g, "void ")
-        .replace(/\bexport\s+(?=(?:const|let|var|function|async\s+function|class)\b)/g, "");
-      try {
-        new vm.Script(`"use strict";\n(async () => {\n${withoutExports}\n})`);
-        const checkNoTopReturn = withoutExports
-          .replace(/\bfor\s+await\s*\(/g, "for (")
-          .replace(/\bawait\b/g, "void ");
-        new vm.Script(`"use strict";\nclass __M { static {\n${checkNoTopReturn}\n} }`);
-        return null;
-      } catch {
-        return primaryMsg;
-      }
-    }
-    return primaryMsg;
+    const execErr = err as { stderr?: Buffer | string; message?: string };
+    const detail = String(execErr.stderr || execErr.message || err).trim();
+    const lines = detail.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const syntaxLine = lines.find((l) => /^SyntaxError:/i.test(l));
+    return syntaxLine ?? lines[0] ?? "Invalid ES module syntax";
   }
 }
 
@@ -241,7 +238,7 @@ export function checkPanelInvariants(
   const htmlTag = htmlNoComments.match(/<html\b[^>]*>/i)?.[0] || "";
   const bodyTag = htmlNoComments.match(/<body\b[^>]*>/i)?.[0] || "";
   const htmlDataThemeRaw = extractAttrValue(htmlTag, "data-theme");
-  const htmlDataTheme = htmlDataThemeRaw !== null ? htmlDataThemeRaw.trim().toLowerCase() : null;
+  const htmlDataTheme = htmlDataThemeRaw;
   const htmlStyle = extractAttrValue(htmlTag, "style") ?? "";
   const bodyStyle = extractAttrValue(bodyTag, "style") ?? "";
 
@@ -370,7 +367,7 @@ export function checkPanelInvariants(
     const rawType = extractAttrValue(openTag, "type");
     let isModuleScript = false;
     if (rawType !== null) {
-      const scriptType = rawType.trim().toLowerCase();
+      const scriptType = rawType.toLowerCase();
       if (scriptType === "module") {
         isModuleScript = true;
       } else {
