@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "kit": "agy-mcp-kit",
   "kitVersion": "0.4.2",
-  "kitCommit": "9ea4ed898da801ed7de33a4185bc60a6bdc2e098",
+  "kitCommit": "b147ef5d871a247ee75b29637b53fea2f3685a8e",
   "files": {
     "THIRD_PARTY_LICENSES/agy-mcp-kit-LICENSE": {
       "source": "LICENSE",
@@ -14,7 +14,7 @@
     },
     "panel/kit/guard.ts": {
       "source": "panel/guard.ts",
-      "sha256": "c2a42d8d8b85979fd77fa2c21842c2987dc63a8da26a6c152f8f4b5f8454cc80"
+      "sha256": "62db3749e9713a3fd77645606407df1dfcac31f698a4f70744e22d36175783f6"
     },
     "panel/kit/tokens.css": {
       "source": "panel/tokens.css",

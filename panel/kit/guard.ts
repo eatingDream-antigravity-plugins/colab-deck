@@ -6,9 +6,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
-export const DEFAULT_MAX_BYTES = 65_536;
-export const WARN_BYTES = 57_344;
-export const HARD_MAX_BYTES = 65_536;
+export const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
+export const WARN_BYTES = 5 * 1024 * 1024;
+export const HARD_MAX_BYTES = 10 * 1024 * 1024;
 
 export const DARK_BG_HEX = "#0B0D12";
 export const LIGHT_BG_HEX = "#F8FAFD";
@@ -622,7 +622,7 @@ export function assertEnNoCjk(enMap: I18nMap, options: EnNoCjkOptions = {}): I18
   return report;
 }
 
-// CLI entrypoint: `node panel/guard.ts <panel.html> [--max-bytes 65536] [--allow-empty-app-root]`
+// CLI entrypoint: `node panel/guard.ts <panel.html> [--max-bytes 10485760] [--allow-empty-app-root]`
 const isMain =
   typeof process !== "undefined" &&
   Boolean(process.argv[1]) &&
@@ -660,7 +660,7 @@ if (isMain) {
     }
   }
   if (!filePath) {
-    console.error("Usage: node panel/guard.ts <panel.html> [--max-bytes 65536] [--allow-empty-app-root]");
+    console.error("Usage: node panel/guard.ts <panel.html> [--max-bytes 10485760] [--allow-empty-app-root]");
     process.exit(2);
   }
   const html = fs.readFileSync(filePath, "utf8");
