@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.12](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.11...v0.3.12) (2026-11-30)
+
+
+### Bug Fixes
+
+* remove non-essential checksum verification and sync kit v0.4.8 ([#41](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/41)) ([5802d47](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/5802d47a2c6dc5bf99f882f74a1db9a1cfddebc3))
+
 ## [0.3.11](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.10...v0.3.11) (2026-11-30)
 
 
