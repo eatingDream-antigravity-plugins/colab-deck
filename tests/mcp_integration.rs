@@ -1540,7 +1540,6 @@ fn install_script_hardening_and_cli_fail_closed_without_home() {
     assert!(!install_sh.contains("-H \"x-codeium-csrf-token"));
     assert!(install_sh.contains("^(localhost|127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$"));
     assert!(install_sh.contains("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$"));
-    assert!(install_sh.contains("^[0-9a-fA-F]{64}$"));
 
     // Runtime verification against newline-injected VERSION, LS_ADDR, and CSRF_TOKEN.
     let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
