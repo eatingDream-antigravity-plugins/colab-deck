@@ -84,3 +84,46 @@ export function adaptPollDelay(baseMs: number, ewmaRttMs: number, down: boolean,
 export function canSchedulePoll(connOk: boolean, down: boolean, auto: boolean, hidden: boolean, embedded: boolean): boolean {
   return (connOk || down) && auto && !hidden && embedded;
 }
+
+export interface SingleFlightPoller {
+  trigger(force?: boolean): Promise<void>;
+  isBusy(): boolean;
+  hasQueuedForce(): boolean;
+}
+
+/**
+ * Enforces `maxInFlight = 1` across periodic and user-forced polls:
+ * - Concurrent non-force polls are dropped while a poll is in flight.
+ * - Any forced poll arriving while busy sets `queuedForce = true` and runs once
+ *   immediately after the in-flight poll settles (coalescing multiple forced triggers).
+ */
+export function createSingleFlightPoller(
+  run: (force: boolean) => Promise<void>,
+  onSettled?: () => void
+): SingleFlightPoller {
+  let busy = false;
+  let queuedForce = false;
+  const trigger = async (force = false): Promise<void> => {
+    if (busy) {
+      if (force) queuedForce = true;
+      return;
+    }
+    busy = true;
+    try {
+      await run(force);
+    } finally {
+      busy = false;
+      if (queuedForce) {
+        queuedForce = false;
+        void trigger(true);
+      } else {
+        onSettled?.();
+      }
+    }
+  };
+  return {
+    trigger,
+    isBusy: () => busy,
+    hasQueuedForce: () => queuedForce,
+  };
+}

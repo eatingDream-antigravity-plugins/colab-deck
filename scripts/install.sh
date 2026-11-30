@@ -135,6 +135,38 @@ refresh_mcp_host() {
   printf 'To apply updates: run `agy plugin disable colab-mcp && agy plugin enable colab-mcp` or Customizations > Installed > colab-mcp > MCP > Restart.\n'
 }
 
+ensure_no_symlink() {
+  if [ -L "$1" ]; then
+    printf 'error: refusing to follow symlink at %s\n' "$1" >&2
+    exit 1
+  fi
+}
+
+install_file() {
+  _src="$1"
+  _dst="$2"
+  _mode="$3"
+  if [ -L "$_src" ] || [ ! -f "$_src" ]; then
+    printf 'error: staged asset missing or symlink: %s\n' "$_src" >&2
+    exit 1
+  fi
+  ensure_no_symlink "$_dst"
+  _tmp_dst="${_dst}.new.$$"
+  ensure_no_symlink "$_tmp_dst"
+  cp "$_src" "$_tmp_dst"
+  chmod "$_mode" "$_tmp_dst"
+  mv -f "$_tmp_dst" "$_dst"
+}
+
+ensure_safe_dest_tree() {
+  ensure_no_symlink "$PLUGINS_DIR"
+  ensure_no_symlink "$DEST"
+  for _sub in bin assets rules skills skills/colab-panel panel panel/dist docs; do
+    ensure_no_symlink "${DEST}/${_sub}"
+  done
+  mkdir -p "${DEST}/bin" "${DEST}/assets" "${DEST}/rules" "${DEST}/skills/colab-panel" "${DEST}/panel/dist" "${DEST}/docs"
+}
+
 install_from_source() {
   SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
   REPO_ROOT="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
@@ -173,24 +205,21 @@ install_from_source() {
   BIN_SRC="${REPO_ROOT}/target/release/colab-mcp"
   PANEL_SRC="${REPO_ROOT}/panel/dist/panel.html"
 
-  mkdir -p "${DEST}/bin" "${DEST}/assets" "${DEST}/rules" "${DEST}/skills/colab-panel" "${DEST}/panel/dist" "${DEST}/docs"
+  ensure_safe_dest_tree
 
-  cp "$BIN_SRC" "${DEST}/bin/colab-mcp.new"
-  chmod 0755 "${DEST}/bin/colab-mcp.new"
-  mv -f "${DEST}/bin/colab-mcp.new" "${DEST}/bin/colab-mcp"
-
-  cp "$PANEL_SRC" "${DEST}/panel/dist/panel.html"
-  cp "${REPO_ROOT}/plugin/plugin.json" "${DEST}/plugin.json"
-  cp "${REPO_ROOT}/plugin/mcp_config.json" "${DEST}/mcp_config.json"
-  cp "${REPO_ROOT}/plugin/rules/AGENTS.md" "${DEST}/rules/AGENTS.md"
-  cp "${REPO_ROOT}/skills/colab-panel/SKILL.md" "${DEST}/skills/colab-panel/SKILL.md"
-  cp "${REPO_ROOT}/assets/logo.svg" "${DEST}/assets/logo.svg"
-  cp "${REPO_ROOT}/LICENSE" "${DEST}/LICENSE"
-  cp "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${DEST}/THIRD_PARTY_NOTICES.md"
-  cp "${REPO_ROOT}/README.md" "${DEST}/README.md"
-  cp "${REPO_ROOT}/README.zh-CN.md" "${DEST}/README.zh-CN.md"
-  cp "${REPO_ROOT}/docs/ai-guide.md" "${DEST}/docs/ai-guide.md"
-  cp "${REPO_ROOT}/llms.txt" "${DEST}/llms.txt"
+  install_file "$BIN_SRC" "${DEST}/bin/colab-mcp" 0755
+  install_file "$PANEL_SRC" "${DEST}/panel/dist/panel.html" 0644
+  install_file "${REPO_ROOT}/plugin/plugin.json" "${DEST}/plugin.json" 0644
+  install_file "${REPO_ROOT}/plugin/mcp_config.json" "${DEST}/mcp_config.json" 0644
+  install_file "${REPO_ROOT}/plugin/rules/AGENTS.md" "${DEST}/rules/AGENTS.md" 0644
+  install_file "${REPO_ROOT}/skills/colab-panel/SKILL.md" "${DEST}/skills/colab-panel/SKILL.md" 0644
+  install_file "${REPO_ROOT}/assets/logo.svg" "${DEST}/assets/logo.svg" 0644
+  install_file "${REPO_ROOT}/LICENSE" "${DEST}/LICENSE" 0644
+  install_file "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${DEST}/THIRD_PARTY_NOTICES.md" 0644
+  install_file "${REPO_ROOT}/README.md" "${DEST}/README.md" 0644
+  install_file "${REPO_ROOT}/README.zh-CN.md" "${DEST}/README.zh-CN.md" 0644
+  install_file "${REPO_ROOT}/docs/ai-guide.md" "${DEST}/docs/ai-guide.md" 0644
+  install_file "${REPO_ROOT}/llms.txt" "${DEST}/llms.txt" 0644
 
   printf 'Installed Colab Deck (colab-mcp) from source into %s\n' "$DEST"
   refresh_mcp_host
@@ -262,7 +291,7 @@ printf 'Downloading %s (%s)...\n' "$ARCHIVE" "$VERSION"
 curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
 curl -fsSL -o "${TMP_DIR}/${ARCHIVE}.sha256" "${BASE_URL}/${ARCHIVE}.sha256"
 
-EXPECTED_SHA="$(awk '{print $1; exit}' "${TMP_DIR}/${ARCHIVE}.sha256" | tr -d '\r\n')"
+EXPECTED_SHA="$(awk '{print $1; exit}' "${TMP_DIR}/${ARCHIVE}.sha256" | tr -d '\r\n' | tr '[:upper:]' '[:lower:]')"
 if [ -z "$EXPECTED_SHA" ]; then
   printf 'error: empty SHA-256 checksum file\n' >&2
   exit 1
@@ -282,6 +311,7 @@ else
   printf 'error: no SHA-256 tool found (need sha256sum, shasum, or openssl)\n' >&2
   exit 1
 fi
+ACTUAL_SHA="$(printf '%s' "$ACTUAL_SHA" | tr '[:upper:]' '[:lower:]')"
 
 if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
   printf 'error: SHA-256 mismatch for %s\n  expected: %s\n  actual:   %s\n' "$ARCHIVE" "$EXPECTED_SHA" "$ACTUAL_SHA" >&2
@@ -294,29 +324,30 @@ STAGE_DIR="${TMP_DIR}/stage"
 mkdir -p "$STAGE_DIR"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$STAGE_DIR"
 
-[ -f "${STAGE_DIR}/bin/colab-mcp" ] || { printf 'error: archive missing bin/colab-mcp\n' >&2; exit 1; }
-[ -f "${STAGE_DIR}/plugin.json" ] || { printf 'error: archive missing plugin.json\n' >&2; exit 1; }
+if [ -n "$(find "$STAGE_DIR" -type l 2>/dev/null)" ]; then
+  printf 'error: refusing archive containing symlinks\n' >&2
+  exit 1
+fi
+[ -f "${STAGE_DIR}/bin/colab-mcp" ] && [ ! -L "${STAGE_DIR}/bin/colab-mcp" ] || { printf 'error: archive missing bin/colab-mcp\n' >&2; exit 1; }
+[ -f "${STAGE_DIR}/plugin.json" ] && [ ! -L "${STAGE_DIR}/plugin.json" ] || { printf 'error: archive missing plugin.json\n' >&2; exit 1; }
 
-mkdir -p "${DEST}/bin" "${DEST}/assets" "${DEST}/rules" "${DEST}/skills/colab-panel" "${DEST}/panel/dist" "${DEST}/docs"
+ensure_safe_dest_tree
 
-# Atomic binary swap so a running MCP server never sees a truncated executable.
-cp "${STAGE_DIR}/bin/colab-mcp" "${DEST}/bin/colab-mcp.new"
-chmod 0755 "${DEST}/bin/colab-mcp.new"
-mv -f "${DEST}/bin/colab-mcp.new" "${DEST}/bin/colab-mcp"
-
-cp "${STAGE_DIR}/panel/dist/panel.html" "${DEST}/panel/dist/panel.html"
-cp "${STAGE_DIR}/plugin.json" "${DEST}/plugin.json"
-cp "${STAGE_DIR}/mcp_config.json" "${DEST}/mcp_config.json"
-cp "${STAGE_DIR}/rules/AGENTS.md" "${DEST}/rules/AGENTS.md"
-cp "${STAGE_DIR}/skills/colab-panel/SKILL.md" "${DEST}/skills/colab-panel/SKILL.md"
-cp "${STAGE_DIR}/assets/logo.svg" "${DEST}/assets/logo.svg"
+# Atomic binary & asset swaps so a running MCP server never sees truncated files or follows symlinks.
+install_file "${STAGE_DIR}/bin/colab-mcp" "${DEST}/bin/colab-mcp" 0755
+install_file "${STAGE_DIR}/panel/dist/panel.html" "${DEST}/panel/dist/panel.html" 0644
+install_file "${STAGE_DIR}/plugin.json" "${DEST}/plugin.json" 0644
+install_file "${STAGE_DIR}/mcp_config.json" "${DEST}/mcp_config.json" 0644
+install_file "${STAGE_DIR}/rules/AGENTS.md" "${DEST}/rules/AGENTS.md" 0644
+install_file "${STAGE_DIR}/skills/colab-panel/SKILL.md" "${DEST}/skills/colab-panel/SKILL.md" 0644
+install_file "${STAGE_DIR}/assets/logo.svg" "${DEST}/assets/logo.svg" 0644
 for f in LICENSE THIRD_PARTY_NOTICES.md README.md README.zh-CN.md llms.txt; do
   if [ -f "${STAGE_DIR}/${f}" ]; then
-    cp "${STAGE_DIR}/${f}" "${DEST}/${f}"
+    install_file "${STAGE_DIR}/${f}" "${DEST}/${f}" 0644
   fi
 done
 if [ -f "${STAGE_DIR}/docs/ai-guide.md" ]; then
-  cp "${STAGE_DIR}/docs/ai-guide.md" "${DEST}/docs/ai-guide.md"
+  install_file "${STAGE_DIR}/docs/ai-guide.md" "${DEST}/docs/ai-guide.md" 0644
 fi
 
 printf '\nInstalled Colab Deck (colab-mcp) %s (%s) to:\n  %s\n\n' "$VERSION" "$TARGET" "$DEST"

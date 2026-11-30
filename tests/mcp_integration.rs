@@ -1626,6 +1626,62 @@ fn install_script_hardening_and_cli_fail_closed_without_home() {
     ));
     assert!(!recorded.contains("-H"));
     assert!(recorded.contains("header = \"x-codeium-csrf-token: csrf-valid-token\""));
+    assert!(install_sh.contains("refusing archive containing symlinks"));
+    assert!(install_sh.contains("refusing to follow symlink at"));
+
+    // Runtime verification that install_file and ensure_safe_dest_tree reject symlinks and swap atomically.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_harness = tmp.path().join("sym_harness.sh");
+        fs::write(
+            &sym_harness,
+            format!(
+                "#!/bin/sh\nset -eu\nNO_RELOAD=1\nFORCE_RELOAD=0\n{}\n\"$@\"\n",
+                &install_sh[fn_start..helper_end]
+            ),
+        )
+        .unwrap();
+        let src_ok = tmp.path().join("src.txt");
+        let dst_ok = tmp.path().join("dst.txt");
+        fs::write(&src_ok, "hello").unwrap();
+        let ok_swap = std::process::Command::new("sh")
+            .arg(&sym_harness)
+            .arg("install_file")
+            .arg(&src_ok)
+            .arg(&dst_ok)
+            .arg("0644")
+            .output()
+            .unwrap();
+        assert!(ok_swap.status.success());
+        assert_eq!(fs::read_to_string(&dst_ok).unwrap(), "hello");
+
+        let dst_sym = tmp.path().join("dst_link.txt");
+        symlink(&dst_ok, &dst_sym).unwrap();
+        let reject_dst = std::process::Command::new("sh")
+            .arg(&sym_harness)
+            .arg("install_file")
+            .arg(&src_ok)
+            .arg(&dst_sym)
+            .arg("0644")
+            .output()
+            .unwrap();
+        assert!(!reject_dst.status.success());
+        assert!(String::from_utf8_lossy(&reject_dst.stderr).contains("refusing to follow symlink"));
+
+        let src_sym = tmp.path().join("src_link.txt");
+        symlink(&src_ok, &src_sym).unwrap();
+        let reject_src = std::process::Command::new("sh")
+            .arg(&sym_harness)
+            .arg("install_file")
+            .arg(&src_sym)
+            .arg(tmp.path().join("dst2.txt"))
+            .arg("0644")
+            .output()
+            .unwrap();
+        assert!(!reject_src.status.success());
+        assert!(String::from_utf8_lossy(&reject_src.stderr).contains("missing or symlink"));
+    }
 
     let bin = env!("CARGO_BIN_EXE_colab-mcp");
     let out = std::process::Command::new(bin)
