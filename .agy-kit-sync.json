@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "kit": "agy-mcp-kit",
-  "kitVersion": "0.4.4",
-  "kitCommit": "da3a00cde553132e9f8f0f07c4343f22e2b57ca6",
+  "kitVersion": "0.4.6",
+  "kitCommit": "e04b50e0db9a69c038b0b4739222dab2afe94aaa",
   "files": {
     "THIRD_PARTY_LICENSES/agy-mcp-kit-LICENSE": {
       "source": "LICENSE",
@@ -10,7 +10,7 @@
     },
     "panel/kit/bridge.ts": {
       "source": "panel/bridge.ts",
-      "sha256": "c7e21b6d524c6835b08cfcad7876abe91239bab5ad5a1589c566694ae103824a"
+      "sha256": "3b599f4402f0b7bb9b2372059bf66e2614c5f57104272fec1f17ce7fa01a1980"
     },
     "panel/kit/guard.ts": {
       "source": "panel/guard.ts",

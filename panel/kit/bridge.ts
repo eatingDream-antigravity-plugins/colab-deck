@@ -806,8 +806,14 @@ export function App(
   let nextId = 1;
   let initOk = false;
   let connEpoch = 0;
+  let hostCtxResetSeq = 0;
   let hostCtxSeq = 0;
-  let pendingHostCtxEvents: Array<{ seq: number; epoch: number; delta: Partial<HostContext> }> = [];
+  let pendingHostCtxEvents: Array<{
+    seq: number;
+    epoch: number;
+    resetSeq: number;
+    delta: Partial<HostContext>;
+  }> = [];
   let hostCtxChain: Promise<void> | null = null;
   let hostCtxRunning = false;
   let connPromise: Promise<void> | null = null;
@@ -990,16 +996,17 @@ export function App(
         const key = method.slice(UI_NOTIF_PREFIX.length);
         if (key === "host-context-changed") {
           const myEpoch = connEpoch;
+          const myResetSeq = hostCtxResetSeq;
           const delta = (params && typeof params === "object" ? params : {}) as Partial<HostContext>;
           hostCtx = mergeHostContext(hostCtx, delta);
           const mergedCtx = hostCtx;
           const changedHostTheme = syncHostContext(mergedCtx, delta);
           const mySeq = ++hostCtxSeq;
-          pendingHostCtxEvents.push({ seq: mySeq, epoch: myEpoch, delta });
+          pendingHostCtxEvents.push({ seq: mySeq, epoch: myEpoch, resetSeq: myResetSeq, delta });
           let taskDone = false;
           const runTask = async (): Promise<void> => {
             try {
-              if (myEpoch !== connEpoch) return;
+              if (myEpoch !== connEpoch || myResetSeq !== hostCtxResetSeq) return;
               if (changedHostTheme && typeof self.onhostthemechanged === "function") {
                 try {
                   const res = self.onhostthemechanged(changedHostTheme);
@@ -1010,9 +1017,9 @@ export function App(
                   // Isolate user callback errors to prevent unhandledrejection.
                 }
               }
-              if (myEpoch !== connEpoch) return;
+              if (myEpoch !== connEpoch || myResetSeq !== hostCtxResetSeq) return;
               const laterDeltas = pendingHostCtxEvents
-                .filter((ev) => ev.epoch === myEpoch && ev.seq > mySeq)
+                .filter((ev) => ev.epoch === myEpoch && ev.resetSeq === myResetSeq && ev.seq > mySeq)
                 .map((ev) => ev.delta);
               if (isHostContextDeltaSuperseded(delta, laterDeltas)) return;
               if (typeof self.onhostcontextchanged === "function") {
@@ -1027,19 +1034,25 @@ export function App(
               }
             } finally {
               taskDone = true;
-              pendingHostCtxEvents = pendingHostCtxEvents.filter(
-                (ev) => ev.epoch === connEpoch && ev.seq > mySeq
-              );
+              if (myEpoch === connEpoch && myResetSeq === hostCtxResetSeq) {
+                pendingHostCtxEvents = pendingHostCtxEvents.filter(
+                  (ev) => ev.epoch === connEpoch && ev.resetSeq === hostCtxResetSeq && ev.seq > mySeq
+                );
+              }
             }
           };
           if (!hostCtxChain && !hostCtxRunning) {
             hostCtxRunning = true;
             const p = runTask();
             if (taskDone) {
-              hostCtxRunning = false;
-            } else {
-              const tracked = p.finally(() => {
+              if (myEpoch === connEpoch && myResetSeq === hostCtxResetSeq) {
                 hostCtxRunning = false;
+              }
+            } else if (myEpoch === connEpoch && myResetSeq === hostCtxResetSeq) {
+              const tracked = p.finally(() => {
+                if (myEpoch === connEpoch && myResetSeq === hostCtxResetSeq) {
+                  hostCtxRunning = false;
+                }
                 if (hostCtxChain === tracked) hostCtxChain = null;
               });
               hostCtxChain = tracked;
@@ -1159,6 +1172,7 @@ export function App(
     hostCaps = null;
     hostCtx = null;
     resolvedHostTheme = null;
+    hostCtxResetSeq += 1;
     pendingHostCtxEvents = [];
     hostCtxChain = null;
     hostCtxRunning = false;
