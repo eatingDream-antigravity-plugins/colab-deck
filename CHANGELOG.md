@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.10](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.9...v0.3.10) (2026-11-30)
+
+
+### Bug Fixes
+
+* **panel:** enforce single-flight poll coalescing and harden install.sh symlink guards ([#37](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/37)) ([3a2560f](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/3a2560fbc264c61cd1121aab87d003427fb221a2))
+
 ## [0.3.9](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.8...v0.3.9) (2026-11-30)
 
 
