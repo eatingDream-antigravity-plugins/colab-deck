@@ -1,7 +1,7 @@
 {
   "name": "colab-mcp",
   "displayName": "Colab Deck",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Interactive Google Colab control panel for Antigravity: ADC and multi-account billing telemetry, GPU sessions with VRAM retry, dual-layer cost guards, SSH port forwarding, and declarative VM plugins.",
   "author": {
     "name": "eatingDream",

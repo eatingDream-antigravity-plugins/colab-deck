@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.4.0...v0.4.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **panel:** enforce global maxInFlight=1 host RPC gate across act() and poller ([#46](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/46)) ([81b34c3](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/81b34c35f2d2697eaddd515cc6ddfb8038721846))
+
 ## [0.4.0](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.12...v0.4.0) (2026-11-30)
 
 
