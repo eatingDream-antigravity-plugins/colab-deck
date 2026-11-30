@@ -144,21 +144,14 @@ jobs:
           cp llms.txt "$STAGE/llms.txt"
           bash scripts/check_sanitized.sh --stage "$STAGE"
           COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE" .
-          if command -v shasum >/dev/null 2>&1; then
-            shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
-          else
-            sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
-          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: colab-mcp-${{ matrix.target }}
-          path: |
-            colab-mcp-${{ env.TAG }}-${{ matrix.target }}.tar.gz
-            colab-mcp-${{ env.TAG }}-${{ matrix.target }}.tar.gz.sha256
+          path: colab-mcp-${{ env.TAG }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
   publish:
-    name: Publish verified release assets
+    name: Publish release assets
     needs: [ensure-release, build]
     runs-on: ubuntu-latest
     permissions:
@@ -174,7 +167,7 @@ jobs:
           pattern: colab-mcp-*
           merge-multiple: true
           path: release-assets
-      - name: Verify tag, checksums, and upload
+      - name: Verify tag and upload
         working-directory: release-assets
         run: |
           oid=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha')
@@ -185,8 +178,7 @@ jobs:
           files=()
           for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
             archive="colab-mcp-$TAG-$target.tar.gz"
-            [[ $(sha256sum "$archive") == "$(cat "$archive.sha256")" ]]
-            files+=("$archive" "$archive.sha256")
+            files+=("$archive")
           done
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --clobber

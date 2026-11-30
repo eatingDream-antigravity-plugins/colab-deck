@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install Colab Deck (colab-mcp) plugin from GitHub Releases with SHA-256 verification,
+# Install Colab Deck (colab-mcp) plugin from GitHub Releases,
 # or build from a local source checkout with --from-source.
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/eatingDream-antigravity-plugins/colab-deck/main/scripts/install.sh | sh
@@ -289,36 +289,6 @@ trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
 
 printf 'Downloading %s (%s)...\n' "$ARCHIVE" "$VERSION"
 curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
-curl -fsSL -o "${TMP_DIR}/${ARCHIVE}.sha256" "${BASE_URL}/${ARCHIVE}.sha256"
-
-EXPECTED_SHA="$(awk '{print $1; exit}' "${TMP_DIR}/${ARCHIVE}.sha256" | tr -d '\r\n' | tr '[:upper:]' '[:lower:]')"
-if [ -z "$EXPECTED_SHA" ]; then
-  printf 'error: empty SHA-256 checksum file\n' >&2
-  exit 1
-fi
-if ! is_single_line_regex "$EXPECTED_SHA" '^[0-9a-fA-F]{64}$'; then
-  printf 'error: invalid SHA-256 checksum format\n' >&2
-  exit 1
-fi
-
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
-elif command -v openssl >/dev/null 2>&1; then
-  ACTUAL_SHA="$(openssl dgst -sha256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $NF}')"
-else
-  printf 'error: no SHA-256 tool found (need sha256sum, shasum, or openssl)\n' >&2
-  exit 1
-fi
-ACTUAL_SHA="$(printf '%s' "$ACTUAL_SHA" | tr '[:upper:]' '[:lower:]')"
-
-if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-  printf 'error: SHA-256 mismatch for %s\n  expected: %s\n  actual:   %s\n' "$ARCHIVE" "$EXPECTED_SHA" "$ACTUAL_SHA" >&2
-  exit 1
-fi
-
-printf 'SHA-256 verified: %s\n' "$ACTUAL_SHA"
 
 STAGE_DIR="${TMP_DIR}/stage"
 mkdir -p "$STAGE_DIR"

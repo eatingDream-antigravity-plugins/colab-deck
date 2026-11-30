@@ -45,7 +45,7 @@
 curl -fsSL https://raw.githubusercontent.com/eatingDream-antigravity-plugins/colab-deck/main/scripts/install.sh | sh
 ```
 
-<sub>自动从 GitHub Releases 下载对应平台预编译二进制（macOS Apple Silicon / Intel、Linux x86_64）、校验 SHA-256 摘要并安装到 <code>~/.gemini/config/plugins/colab-mcp</code>。如需源码编译，克隆仓库后运行 <code>./scripts/install.sh --from-source</code>。在 Antigravity 内安装时会自动通过 <code>RefreshMcpServers</code> 热重载 MCP 服务（传入 <code>--no-reload</code> 可跳过；在 Antigravity 外部可传 <code>--reload</code> 通过 <code>agy</code> 切换重载）。随时可执行 <code>curl -fsSL https://raw.githubusercontent.com/eatingDream-antigravity-plugins/colab-deck/main/scripts/install.sh | sh -s -- --uninstall</code> 卸载。</sub>
+<sub>自动从 GitHub Releases 下载对应平台预编译二进制（macOS Apple Silicon / Intel、Linux x86_64）并安装到 <code>~/.gemini/config/plugins/colab-mcp</code>。如需源码编译，克隆仓库后运行 <code>./scripts/install.sh --from-source</code>。在 Antigravity 内安装时会自动通过 <code>RefreshMcpServers</code> 热重载 MCP 服务（传入 <code>--no-reload</code> 可跳过；在 Antigravity 外部可传 <code>--reload</code> 通过 <code>agy</code> 切换重载）。随时可执行 <code>curl -fsSL https://raw.githubusercontent.com/eatingDream-antigravity-plugins/colab-deck/main/scripts/install.sh | sh -s -- --uninstall</code> 卸载。</sub>
 
 重载 Antigravity 即可打开 **Colab Deck**，或先用零计费演示模式体验：
 

@@ -45,7 +45,7 @@ Requires the official Google Colab CLI (`colab`) on your `PATH` (or via `COLAB_M
 curl -fsSL https://raw.githubusercontent.com/eatingDream-antigravity-plugins/colab-deck/main/scripts/install.sh | sh
 ```
 
-<sub>Downloads the prebuilt binary from GitHub Releases (macOS Apple Silicon, macOS Intel, Linux x86_64), verifies its SHA-256 checksum, and installs into <code>~/.gemini/config/plugins/colab-mcp</code>. Prefer building from source? Clone and run <code>./scripts/install.sh --from-source</code>. Inside Antigravity, the installer live-refreshes the MCP server via <code>RefreshMcpServers</code> (pass <code>--no-reload</code> to skip; outside Antigravity, pass <code>--reload</code> to toggle via <code>agy</code>). Uninstall anytime with <code>curl -fsSL https://raw.githubusercontent.com/eatingDream-antigravity-plugins/colab-deck/main/scripts/install.sh | sh -s -- --uninstall</code>.</sub>
+<sub>Downloads the prebuilt binary from GitHub Releases (macOS Apple Silicon, macOS Intel, Linux x86_64) and installs into <code>~/.gemini/config/plugins/colab-mcp</code>. Prefer building from source? Clone and run <code>./scripts/install.sh --from-source</code>. Inside Antigravity, the installer live-refreshes the MCP server via <code>RefreshMcpServers</code> (pass <code>--no-reload</code> to skip; outside Antigravity, pass <code>--reload</code> to toggle via <code>agy</code>). Uninstall anytime with <code>curl -fsSL https://raw.githubusercontent.com/eatingDream-antigravity-plugins/colab-deck/main/scripts/install.sh | sh -s -- --uninstall</code>.</sub>
 
 Reload Antigravity and open **Colab Deck**, or try zero-billing mock mode right away:
 
