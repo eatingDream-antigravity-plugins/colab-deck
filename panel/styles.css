@@ -11,7 +11,7 @@ input,select,.ch,.seg,.tabs,.pg{background:var(--s2)}.cd,.more-pop,[aria-pressed
 .el,.kl,.wm,select{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ch,.tb,.hv,.hvs,.pl,.b,.seg button,.more summary{white-space:nowrap}
 .dt,.ch,.seg,.seg button,.swp,.sd,.pg{border-radius:9em}input,select,.bnr,.tabs,.b,.lg,.ep .em,.more-pop{border-radius:8px}.em,.bx,.tb,.pl,.b.s,.more summary{border-radius:6px}
 svg,.em,.wm,.fs0,.sd,.ib,.tb{flex-shrink:0}input,select,.hd,.f1,.rl,.hc,.fi,.fb{min-width:0}
-.mn,code,.lg{font-family:var(--mn)}.app{gap:10px;padding:8px 10px;max-width:100%;margin:0 auto}.hd,.ls,.cd,.rw,.fg,.g2,.ep,.af{gap:8px}.rl,.hvs,.bnr{gap:6px}.hv,.pl{gap:4px}.hc,.fi{gap:3px}
+.mn,code,.lg{font-family:var(--mn)}.app{gap:10px;padding:8px 10px;max-width:100%;margin:0 auto}.cb-scope[data-embedded="1"]>.app{padding:0;max-width:none}.hd,.ls,.cd,.rw,.fg,.g2,.ep,.af{gap:8px}.rl,.hvs,.bnr{gap:6px}.hv,.pl{gap:4px}.hc,.fi{gap:3px}
 .em,.ch,.seg,.bx{height:24px}.em,.bx{width:24px}.tb,.b,.more summary{height:30px;padding:0 12px}.ch,.b.s,.more-s summary{height:26px;padding:0 10px}.hd{min-height:38px}
 .em{position:relative;color:var(--ac)}.dt{position:absolute;right:-2px;bottom:-2px;width:8px;height:8px;background:var(--c,var(--t3));outline:2px solid var(--bg)}
 .dt[data-k=ok],.dt[data-k=wn]{animation:pls 2s infinite}@keyframes pls{50%{transform:scale(1.18)}}
