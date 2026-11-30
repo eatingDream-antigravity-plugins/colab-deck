@@ -180,7 +180,7 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
 
   let snap: ColabSnap | null = null, snapAt = Date.now(), lastSync = 0, snapFromCache = false, tab: TabId = TABS[0], lang: Locale = host.initialLang ?? ZH, pickedLang = embedded, chartIdx = 2;
   let themePref: ThemePreference = host.initialTheme ?? "system", lastHostTheme: "light" | "dark" = "dark", themeLocked = embedded;
-  let auto = true, busy = false, pollT: ReturnType<typeof setTimeout> | null = null, delayMs = 4e3, ewmaRttMs = 0, pollSeq = 0, failCount = 0, down = false;
+  let auto = true, busy = false, pollT: ReturnType<typeof setTimeout> | null = null, delayMs = 4e3, ewmaRttMs = 0, pollSeq = 0, failCount = 0, down = false, downGen = 0;
   let ready = host.initialReady ? 1 : 0, canTools = host.initialCanCallTools ? 1 : 0, connOk = !!(ready && canTools), epoch = 0, snapEp = -1, destroyed = false;
   let armed: string | null = null, newSessOpen = false, swPrev: { id: string; data: ColabSwitchPreviewData } | null = null, hfModels: ColabHfModel[] = [], hfFit: ColabHfFitResult | null = null;
   let selPlg = LL, builtPlg: string | null = null, selRepo = "unsloth/Qwen3-32B-GGUF";
@@ -505,7 +505,8 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
   const renderAll = (): void => { renderHeader(); for (const n of TABS) H(panes[n], tab !== n); if (snap) VIEWS[tab](snap); };
   const nowMs = (): number => typeof performance !== "undefined" ? performance.now() : Date.now();
   const applySnap = (d: ColabSnap | null | undefined, epk = epoch, fromCache = false): void => {
-    if (destroyed || !d || d.unchanged || epk < snapEp || (!snapFromCache && snap && epk === snapEp && d.rev != null && d.rev < snap.rev)) return;
+    if (destroyed || !d || d.unchanged || epk < epoch || epk < snapEp || (!snapFromCache && snap && epk === snapEp && d.rev != null && d.rev < snap.rev)) return;
+    if (embedded && !fromCache && connOk && (down || failCount > 0)) { failCount = 0; down = false; bnr = null; }
     snap = d; snapEp = epk; snapFromCache = fromCache; snapAt = lastSync = Date.now();
     if (!fromCache && !embedded) host.onSaveCache?.(d);
     if (d.settings?.last_host_theme === "light" || d.settings?.last_host_theme === "dark") lastHostTheme = d.settings.last_host_theme;
@@ -527,19 +528,20 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
     if (destroyed) throw OA(new Error(""), { code: BNT }) as RpcError;
     if (!emb()) throw OA(new Error(""), { code: BNT }) as RpcError;
     if (!hst() && host.connectBridge) { if (await host.connectBridge()) epoch += 1; }
+    if (destroyed) throw OA(new Error(""), { code: BNT }) as RpcError;
     if (!(connOk = hst())) throw OA(new Error(""), { code: BNT }) as RpcError;
-    const res = await host.callTool(tool, args), d = parseR(res);
+    const epk = epoch, res = await host.callTool(tool, args), d = parseR(res);
     if (res?.isError) throw OA(new Error(d?.error || res.content?.[0]?.text || ""), { code: d?.kind || CLE, loc: d?.localized }) as RpcError;
-    return d;
+    return { d, epk };
   }
   const errCode = (e: RpcError, fb: string): string => e.code || (/^Timeout:/i.test(e.message || "") ? "bridge_timeout" : fb);
   const pollFlight = createSingleFlightPoller(async (force) => {
     if (embedded || destroyed) return;
     if (pollT !== null) { CT(pollT); pollT = null; }
-    const seq = ++pollSeq; busy = true; swEl.classList.add("on"); const t0 = nowMs(), epk = epoch;
+    const seq = ++pollSeq, dg = downGen; busy = true; swEl.classList.add("on"); const t0 = nowMs();
     try {
-      const p = await rpc(CM("app_poll"), { since_rev: (force || snapFromCache || !!snap?.partial) ? null : (snap?.rev ?? null), force });
-      if (destroyed || seq !== pollSeq) return;
+      const { d: p, epk } = await rpc(CM("app_poll"), { since_rev: (force || snapFromCache || !!snap?.partial) ? null : (snap?.rev ?? null), force });
+      if (destroyed || seq !== pollSeq || dg !== downGen) return;
       ewmaRttMs = updateEwmaRtt(ewmaRttMs, nowMs() - t0, +(p?.server_ms ?? 0) || 0).ewmaRttMs;
       const wasDown = down; failCount = 0; down = false; lastSync = Date.now();
       if (p && !p.unchanged && p.rev != null) applySnap(p as ColabSnap, epk);
@@ -558,9 +560,8 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
     return pollFlight.trigger(force);
   }
   async function act(tool: string, args: Record<string, unknown>, msgOk?: string) {
-    const epk = epoch;
     try {
-      const d = await rpc(tool, args);
+      const { d, epk } = await rpc(tool, args);
       if (destroyed) return null;
       bnr = null; dimErr = null; syncBnr(); onSnap(d, epk); if (msgOk) flash(msgOk); return d;
     } catch (e) { if (!destroyed) { const err = e as RpcError; showErr(errCode(err, "bridge_rpc"), err.message || ST(err), err.loc); } return null; }
@@ -663,13 +664,13 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
       if (host.freshBoot) schedulePoll();
       else if (!snap || snap.syncing || !host.freshBoot) void poll(false);
     },
-    setDown(): void { failCount = 3; down = true; schedulePoll(); },
+    setDown(): void { failCount = 3; down = true; downGen += 1; schedulePoll(); },
     destroy(): void {
       if (destroyed) return;
       destroyed = true;
       clearInterval(tickId); onHide(); CT(fbT);
       if (!embedded) DC.removeEventListener("visibilitychange", onVis);
-      if (embedded) root.replaceChildren?.();
+      if (embedded) scopeEl.remove();
     },
   };
 }

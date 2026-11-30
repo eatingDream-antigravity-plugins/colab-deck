@@ -384,7 +384,7 @@ test("single-flight poller enforces maxInFlight === 1 and coalesces overlapping 
   assert.ok(!viewSrc.includes("if (!busy) void poll(true)"), "backend_mode switch must queue poll(true) rather than dropping it when busy");
 });
 
-test("mountColabView embedded mode mounts .cb-scope[data-embedded], omits standalone header/theme, and cleans up", async () => {
+test("mountColabView embedded mode mounts .cb-scope[data-embedded], omits standalone header/theme, and cleans up", async (t) => {
   const { mountColabView } = await import("../colab-view.ts");
   type El = { tagName: string; className: string; textContent: string; value: string; checked: boolean; hidden: boolean; name: string; type: string; style: Record<string, string>; dataset: Record<string, string>; attrs: Map<string, string>; children: El[]; listeners: Map<string, Array<(e?: any) => void>>; parent: El | null; append(...ns: any[]): void; replaceChildren(...ns: any[]): void; insertBefore(n: any, r: any): any; remove(): void; setAttribute(k: string, v: string): void; getAttribute(k: string): string | null; removeAttribute(k: string): void; classList: { add(c: string): void; remove(c: string): void; toggle(c: string, f?: boolean): void }; addEventListener(e: string, fn: (ev?: any) => void): void; removeEventListener(e: string, fn: (ev?: any) => void): void; querySelector(s: string): El | null; querySelectorAll(s: string): El[]; closest(s: string): El | null; };
   const mk = (tag: string): El => {
@@ -419,6 +419,7 @@ test("mountColabView embedded mode mounts .cb-scope[data-embedded], omits standa
     initialBoot: { rev: 5, backend_mode: "mock", usage: { projected_balance_cu: 90 }, sessions: [{ display_name: "g4", hardware: "G4", endpoint: "ep1" }] },
     callTool: async (tool, args) => { calls.push({ tool, args }); return { structuredContent: { rev: 6 } }; },
   });
+  t.after(() => view.destroy());
   const scope = root.children[0];
   assert.equal(scope.className, "cb-scope");
   assert.equal(scope.getAttribute("data-embedded"), "1");
