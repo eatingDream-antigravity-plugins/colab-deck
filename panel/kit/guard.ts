@@ -36,12 +36,31 @@ export interface PanelGuardOptions {
   bootPlaceholder?: string | null;
   skipJsParse?: boolean;
   allowEmptyAppRoot?: boolean;
+  forbidParallelRpcBursts?: boolean;
 }
 
 export interface PanelGuardResult {
   ok: boolean;
   bytes: number;
   warnings: string[];
+  errors: string[];
+}
+
+export interface RpcBurstViolation {
+  line: number;
+  combinator: "Promise.all" | "Promise.allSettled";
+  method: string;
+  snippet: string;
+}
+
+export interface RpcSerializationOptions {
+  fileName?: string;
+  methods?: Iterable<string>;
+}
+
+export interface RpcSerializationResult {
+  ok: boolean;
+  violations: RpcBurstViolation[];
   errors: string[];
 }
 
@@ -157,6 +176,17 @@ function extractAttrValue(tag: string, attrName: string): string | null {
   return m[1] ?? m[2] ?? m[3] ?? "";
 }
 
+function extractUncommentedScripts(html: string): string[] {
+  const scripts: string[] = [];
+  const tokenRe = /<!--[\s\S]*?-->|<style\b[^>]*>[\s\S]*?<\/style>|<script\b[^>]*>[\s\S]*?<\/script>/gi;
+  for (const m of html.matchAll(tokenRe)) {
+    if (/^<script\b/i.test(m[0])) {
+      scripts.push(m[0]);
+    }
+  }
+  return scripts;
+}
+
 /**
  * Evaluates all Lucid Indigo panel invariants against a compiled self-contained HTML string.
  * Returns `{ ok, bytes, warnings, errors }`.
@@ -171,6 +201,7 @@ export function checkPanelInvariants(
   const bootPlaceholder = options.bootPlaceholder ?? null;
   const skipJsParse = options.skipJsParse === true;
   const allowEmptyAppRoot = options.allowEmptyAppRoot === true;
+  const forbidParallelRpcBursts = options.forbidParallelRpcBursts === true;
 
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -355,8 +386,8 @@ export function checkPanelInvariants(
     errors.push("forbidden --buncss-* declaration detected");
   }
 
-  // Exactly one inline <script> or <script type="module">
-  const scripts = htmlNoComments.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || [];
+  // Exactly one inline <script> or <script type="module"> (extracted before stripping HTML comments inside <script>)
+  const scripts = extractUncommentedScripts(html);
   if (scripts.length !== 1) {
     errors.push(`expected exactly 1 inline <script> tag, found ${scripts.length}`);
   } else {
@@ -379,12 +410,16 @@ export function checkPanelInvariants(
     if (bootPlaceholder && !scripts[0].includes(bootPlaceholder)) {
       errors.push(`missing SSR boot placeholder: ${bootPlaceholder}`);
     }
+    const jsBody = scripts[0].replace(/^<script\b[^>]*>|<\/script>$/gi, "");
     if (!skipJsParse) {
-      const jsBody = scripts[0].replace(/^<script\b[^>]*>|<\/script>$/gi, "");
       const syntaxErr = validateInlineScriptSyntax(jsBody, isModuleScript);
       if (syntaxErr) {
         errors.push(`inline <script> syntax error: ${syntaxErr}`);
       }
+    }
+    if (forbidParallelRpcBursts) {
+      const rpcReport = checkRpcSerialization(jsBody, { fileName: "inline <script>" });
+      for (const err of rpcReport.errors) errors.push(err);
     }
   }
 
@@ -619,7 +654,903 @@ export function assertEnNoCjk(enMap: I18nMap, options: EnNoCjkOptions = {}): I18
   return report;
 }
 
-// CLI entrypoint: `node panel/guard.ts <panel.html> [--max-bytes 10485760] [--allow-empty-app-root]`
+export const DEFAULT_RPC_METHODS = Object.freeze([
+  "callTool",
+  "callServerTool",
+  "callServerToolWithMetrics",
+] as const);
+
+const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const CONTROL_FLOW_PAREN_KEYWORDS = new Set(["if", "while", "for", "with", "catch"]);
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "case",
+  "in",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "await",
+  "yield",
+  "else",
+  "do",
+]);
+const REGEX_PRECEDING_PUNCT = new Set([
+  "",
+  "(",
+  ")ctrl",
+  "[",
+  "{",
+  ",",
+  ";",
+  ":",
+  "?",
+  "!",
+  "=",
+  "+",
+  "-",
+  "*",
+  "%",
+  "&",
+  "|",
+  "^",
+  "~",
+  "<",
+  ">",
+]);
+
+function isJsLineTerminator(ch: string): boolean {
+  return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+}
+
+function maskChar(ch: string): string {
+  return isJsLineTerminator(ch) ? ch : " ";
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Masks JS/TS comments, quoted strings, regex literals, and non-interpolated template text
+ * with spaces while preserving exact UTF-16 offsets, line breaks, and `${...}` expressions.
+ */
+function maskJsNonCode(source: string): string {
+  const n = source.length;
+  const out = new Array<string>(n);
+  const tplBraceDepths: number[] = [];
+  const parenStack: boolean[] = [];
+  let braceDepth = 0;
+  let prevToken = "";
+  let i = 0;
+
+  const scanTemplateText = (): void => {
+    while (i < n) {
+      const ch = source[i];
+      if (ch === "\\") {
+        out[i] = maskChar(ch);
+        i += 1;
+        if (i < n) {
+          out[i] = maskChar(source[i]);
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "$" && source[i + 1] === "{") {
+        out[i] = " ";
+        out[i + 1] = " ";
+        tplBraceDepths.push(braceDepth);
+        braceDepth += 1;
+        prevToken = "{";
+        i += 2;
+        return;
+      }
+      out[i] = maskChar(ch);
+      i += 1;
+      if (ch === "`") {
+        prevToken = '"';
+        return;
+      }
+    }
+  };
+
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1] ?? "";
+
+    if (ch === "/" && next === "/") {
+      out[i] = " ";
+      out[i + 1] = " ";
+      i += 2;
+      while (i < n && !isJsLineTerminator(source[i])) {
+        out[i] = " ";
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      out[i] = " ";
+      out[i + 1] = " ";
+      i += 2;
+      while (i < n) {
+        if (source[i] === "*" && source[i + 1] === "/") {
+          out[i] = " ";
+          out[i + 1] = " ";
+          i += 2;
+          break;
+        }
+        out[i] = maskChar(source[i]);
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      out[i] = " ";
+      i += 1;
+      while (i < n) {
+        const c = source[i];
+        if (c === "\\") {
+          out[i] = maskChar(c);
+          i += 1;
+          if (i < n) {
+            out[i] = maskChar(source[i]);
+            i += 1;
+          }
+          continue;
+        }
+        out[i] = maskChar(c);
+        i += 1;
+        if (c === quote || isJsLineTerminator(c)) break;
+      }
+      prevToken = '"';
+      continue;
+    }
+
+    if (ch === "`") {
+      out[i] = " ";
+      i += 1;
+      scanTemplateText();
+      continue;
+    }
+
+    if (
+      ch === "/" &&
+      (REGEX_PRECEDING_PUNCT.has(prevToken) || REGEX_PRECEDING_KEYWORDS.has(prevToken))
+    ) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < n) {
+        const rc = source[j];
+        if (isJsLineTerminator(rc)) break;
+        if (rc === "\\") {
+          j += 2;
+          continue;
+        }
+        if (rc === "[") inClass = true;
+        else if (rc === "]") inClass = false;
+        else if (rc === "/" && !inClass) {
+          closed = true;
+          j += 1;
+          while (j < n && /[A-Za-z]/.test(source[j])) j += 1;
+          break;
+        }
+        j += 1;
+      }
+      if (closed) {
+        for (let k = i; k < j; k += 1) out[k] = maskChar(source[k]);
+        prevToken = "/re/";
+        i = j;
+        continue;
+      }
+    }
+
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_$]/.test(source[j])) j += 1;
+      const ident = source.slice(i, j);
+      for (let k = i; k < j; k += 1) out[k] = source[k];
+      prevToken = prevToken === "." ? `.${ident}` : ident;
+      i = j;
+      continue;
+    }
+
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[0-9A-Za-z_.]/.test(source[j])) j += 1;
+      for (let k = i; k < j; k += 1) out[k] = source[k];
+      prevToken = "0";
+      i = j;
+      continue;
+    }
+
+    if (ch === "(") {
+      out[i] = ch;
+      parenStack.push(CONTROL_FLOW_PAREN_KEYWORDS.has(prevToken));
+      prevToken = "(";
+      i += 1;
+      continue;
+    }
+
+    if (ch === ")") {
+      out[i] = ch;
+      const isCtrl = parenStack.pop() === true;
+      prevToken = isCtrl ? ")ctrl" : ")";
+      i += 1;
+      continue;
+    }
+
+    if (ch === "{") {
+      out[i] = ch;
+      braceDepth += 1;
+      prevToken = "{";
+      i += 1;
+      continue;
+    }
+
+    if (ch === "}") {
+      if (
+        tplBraceDepths.length > 0 &&
+        braceDepth - 1 === tplBraceDepths[tplBraceDepths.length - 1]
+      ) {
+        tplBraceDepths.pop();
+        braceDepth -= 1;
+        out[i] = " ";
+        i += 1;
+        scanTemplateText();
+        continue;
+      }
+      out[i] = ch;
+      braceDepth = Math.max(0, braceDepth - 1);
+      prevToken = "}";
+      i += 1;
+      continue;
+    }
+
+    out[i] = ch;
+    if (!/\s/.test(ch)) {
+      if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+        if (i + 1 < n) out[i + 1] = next;
+        prevToken = `${ch}${next}`;
+        i += 2;
+        continue;
+      }
+      prevToken = ch;
+    }
+    i += 1;
+  }
+
+  return out.join("");
+}
+
+function skipOptionalTypeArgs(masked: string, start: number): number {
+  let pos = start;
+  while (pos < masked.length && /\s/.test(masked[pos])) pos += 1;
+  if (masked[pos] !== "<") return pos;
+  let angleDepth = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  while (pos < masked.length) {
+    const ch = masked[pos];
+    if (ch === "<") {
+      angleDepth += 1;
+    } else if (ch === ">" && masked[pos - 1] !== "=") {
+      angleDepth -= 1;
+      if (angleDepth === 0 && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        pos += 1;
+        while (pos < masked.length && /\s/.test(masked[pos])) pos += 1;
+        return pos;
+      }
+    } else if (ch === "{") {
+      braceDepth += 1;
+    } else if (ch === "}") {
+      if (braceDepth === 0) return start;
+      braceDepth -= 1;
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      if (parenDepth === 0) return start;
+      parenDepth -= 1;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]") {
+      if (bracketDepth === 0) return start;
+      bracketDepth -= 1;
+    } else if (ch === ";" && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+      return start;
+    }
+    pos += 1;
+  }
+  return start;
+}
+
+function findMatchingCloseParen(masked: string, openParen: number): number {
+  let depth = 0;
+  for (let pos = openParen; pos < masked.length; pos += 1) {
+    const ch = masked[pos];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return pos;
+    }
+  }
+  return -1;
+}
+
+function lineNumberAt(source: string, index: number): number {
+  let line = 1;
+  const end = Math.min(index, source.length);
+  for (let i = 0; i < end; i += 1) {
+    const ch = source[i];
+    if (ch === "\r") {
+      line += 1;
+      if (i + 1 < end && source[i + 1] === "\n") i += 1;
+    } else if (ch === "\n" || ch === "\u2028" || ch === "\u2029") {
+      line += 1;
+    }
+  }
+  return line;
+}
+
+interface ScopedRpcBinding {
+  ident: string;
+  method: string | null;
+  declOffset: number;
+  blockStart: number;
+  blockEnd: number;
+}
+
+function extractParamIdents(paramSlice: string): string[] {
+  const idents: string[] = [];
+  let pDepth = 0;
+  let bDepth = 0;
+  let kDepth = 0;
+  let aDepth = 0;
+  let segStart = 0;
+
+  const collectSegment = (raw: string): void => {
+    const trimmed = raw
+      .trim()
+      .replace(/^(?:(?:public|private|protected|readonly)\s+)+/, "")
+      .replace(/^\.\.\.\s*/, "");
+    const m = /^([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
+    if (m && m[1] !== "this") {
+      idents.push(m[1]);
+    }
+  };
+
+  for (let i = 0; i < paramSlice.length; i += 1) {
+    const ch = paramSlice[i];
+    if (ch === "(") pDepth += 1;
+    else if (ch === ")") pDepth = Math.max(0, pDepth - 1);
+    else if (ch === "{") bDepth += 1;
+    else if (ch === "}") bDepth = Math.max(0, bDepth - 1);
+    else if (ch === "[") kDepth += 1;
+    else if (ch === "]") kDepth = Math.max(0, kDepth - 1);
+    else if (ch === "<") aDepth += 1;
+    else if (ch === ">" && paramSlice[i - 1] !== "=") aDepth = Math.max(0, aDepth - 1);
+    else if (ch === "," && pDepth === 0 && bDepth === 0 && kDepth === 0 && aDepth === 0) {
+      collectSegment(paramSlice.slice(segStart, i));
+      segStart = i + 1;
+    }
+  }
+  collectSegment(paramSlice.slice(segStart));
+  return idents;
+}
+
+function findExprEnd(masked: string, start: number): number {
+  let pDepth = 0;
+  let bDepth = 0;
+  let kDepth = 0;
+  for (let i = start; i < masked.length; i += 1) {
+    const ch = masked[i];
+    if (ch === "(") pDepth += 1;
+    else if (ch === ")") {
+      if (pDepth === 0) return i;
+      pDepth -= 1;
+    } else if (ch === "{") bDepth += 1;
+    else if (ch === "}") {
+      if (bDepth === 0) return i;
+      bDepth -= 1;
+    } else if (ch === "[") kDepth += 1;
+    else if (ch === "]") {
+      if (kDepth === 0) return i;
+      kDepth -= 1;
+    } else if ((ch === "," || ch === ";") && pDepth === 0 && bDepth === 0 && kDepth === 0) {
+      return i;
+    }
+  }
+  return masked.length;
+}
+
+function findFunctionBodyBrace(masked: string, afterCloseParen: number): number {
+  let pos = afterCloseParen;
+  let pDepth = 0;
+  let kDepth = 0;
+  let aDepth = 0;
+  let sawColon = false;
+  while (pos < masked.length) {
+    const ch = masked[pos];
+    if (ch === ":" && pDepth === 0 && kDepth === 0 && aDepth === 0) {
+      sawColon = true;
+      pos += 1;
+      continue;
+    }
+    if (ch === "{") {
+      if (!sawColon) return pos;
+      // Inside return type annotation `{ a: string } { ... }`: skip type literal if followed by more type/brace
+      let bDepth = 1;
+      let endBrace = pos + 1;
+      while (endBrace < masked.length && bDepth > 0) {
+        if (masked[endBrace] === "{") bDepth += 1;
+        else if (masked[endBrace] === "}") bDepth -= 1;
+        endBrace += 1;
+      }
+      let look = endBrace;
+      while (look < masked.length && /\s/.test(masked[look])) look += 1;
+      if (masked[look] === "{" || masked[look] === "|" || masked[look] === "&" || masked[look] === "[") {
+        pos = endBrace;
+        continue;
+      }
+      return pos;
+    }
+    if (ch === "(") pDepth += 1;
+    else if (ch === ")") pDepth = Math.max(0, pDepth - 1);
+    else if (ch === "[") kDepth += 1;
+    else if (ch === "]") kDepth = Math.max(0, kDepth - 1);
+    else if (ch === "<") aDepth += 1;
+    else if (ch === ">" && masked[pos - 1] !== "=") aDepth = Math.max(0, aDepth - 1);
+    else if (ch === ";" && pDepth === 0 && kDepth === 0 && aDepth === 0) return -1;
+    pos += 1;
+  }
+  return -1;
+}
+
+function collectScopedRpcBindings(masked: string, rpcCallRe: RegExp): ScopedRpcBinding[] {
+  const blocks: Array<{ start: number; end: number }> = [{ start: 0, end: masked.length }];
+  const braceToBlock = new Map<number, number>();
+  const stack: number[] = [];
+  for (let i = 0; i < masked.length; i += 1) {
+    if (masked[i] === "{") {
+      const idx = blocks.length;
+      blocks.push({ start: i, end: masked.length });
+      braceToBlock.set(i, idx);
+      stack.push(idx);
+    } else if (masked[i] === "}" && stack.length > 0) {
+      const idx = stack.pop()!;
+      blocks[idx].end = i;
+    }
+  }
+
+  interface RawDecl {
+    ident: string;
+    method: string | null;
+    declOffset: number;
+  }
+  const rawDecls: RawDecl[] = [];
+  const declRe =
+    /\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=;\r\n\u2028\u2029]+)?=\s*([^;\r\n\u2028\u2029]+)/g;
+  for (const m of masked.matchAll(declRe)) {
+    const ident = m[1];
+    const rhs = m[2] ?? "";
+    const declOffset = m.index ?? 0;
+    let rpcMethod: string | null = null;
+    if (!/=>|\bfunction\b/.test(rhs)) {
+      rpcCallRe.lastIndex = 0;
+      const callMatch = rpcCallRe.exec(rhs);
+      if (callMatch && !/\bawait\b/.test(rhs.slice(0, callMatch.index))) {
+        rpcMethod = callMatch[1] ?? null;
+      }
+    }
+    rawDecls.push({ ident, method: rpcMethod, declOffset });
+  }
+
+  const bindings: ScopedRpcBinding[] = [];
+  if (rawDecls.length > 0) {
+    const activeStack: number[] = [0];
+    let dIdx = 0;
+    for (let i = 0; i < masked.length && dIdx < rawDecls.length; i += 1) {
+      while (dIdx < rawDecls.length && rawDecls[dIdx].declOffset === i) {
+        const blk = blocks[activeStack[activeStack.length - 1]];
+        const d = rawDecls[dIdx];
+        bindings.push({
+          ident: d.ident,
+          method: d.method,
+          declOffset: d.declOffset,
+          blockStart: blk.start,
+          blockEnd: blk.end,
+        });
+        dIdx += 1;
+      }
+      if (masked[i] === "{") {
+        const bIdx = braceToBlock.get(i);
+        if (bIdx !== undefined) activeStack.push(bIdx);
+      } else if (masked[i] === "}" && activeStack.length > 1) {
+        activeStack.pop();
+      }
+    }
+  }
+
+  // Function declarations/expressions: bind parameters (`method: null`) to function body block
+  const fnRe = /\bfunction\b\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*)?/g;
+  for (const m of masked.matchAll(fnRe)) {
+    const afterFn = (m.index ?? 0) + m[0].length;
+    const openParen = skipOptionalTypeArgs(masked, afterFn);
+    if (masked[openParen] !== "(") continue;
+    const closeParen = findMatchingCloseParen(masked, openParen);
+    if (closeParen === -1) continue;
+    const bodyBrace = findFunctionBodyBrace(masked, closeParen + 1);
+    if (bodyBrace === -1) continue;
+    const blkIdx = braceToBlock.get(bodyBrace);
+    if (blkIdx === undefined) continue;
+    const blk = blocks[blkIdx];
+    for (const ident of extractParamIdents(masked.slice(openParen + 1, closeParen))) {
+      bindings.push({
+        ident,
+        method: null,
+        declOffset: openParen,
+        blockStart: blk.start,
+        blockEnd: blk.end,
+      });
+    }
+  }
+
+  // Arrow functions: `ident => ...` and `(...) => ...`
+  for (const m of masked.matchAll(/=>/g)) {
+    const arrowIdx = m.index ?? 0;
+    let bodyPos = arrowIdx + 2;
+    while (bodyPos < masked.length && /\s/.test(masked[bodyPos])) bodyPos += 1;
+    let scopeStart = arrowIdx;
+    let scopeEnd = masked.length;
+    if (masked[bodyPos] === "{") {
+      const blkIdx = braceToBlock.get(bodyPos);
+      if (blkIdx !== undefined) {
+        scopeStart = blocks[blkIdx].start;
+        scopeEnd = blocks[blkIdx].end;
+      }
+    } else {
+      scopeEnd = findExprEnd(masked, bodyPos);
+    }
+
+    let left = arrowIdx - 1;
+    while (left >= 0 && /\s/.test(masked[left])) left -= 1;
+    if (left >= 0 && /[A-Za-z0-9_$]/.test(masked[left])) {
+      let idStart = left;
+      while (idStart > 0 && /[A-Za-z0-9_$]/.test(masked[idStart - 1])) idStart -= 1;
+      const ident = masked.slice(idStart, left + 1);
+      if (JS_IDENT_RE.test(ident) && ident !== "async") {
+        bindings.push({
+          ident,
+          method: null,
+          declOffset: idStart,
+          blockStart: idStart,
+          blockEnd: scopeEnd,
+        });
+        continue;
+      }
+    }
+    // Walk left past optional return type annotation to find `)` of `(params)`
+    let closeParen = -1;
+    let scan = left;
+    let bDepth = 0;
+    let kDepth = 0;
+    let aDepth = 0;
+    while (scan >= 0) {
+      const ch = masked[scan];
+      if (ch === ")" && bDepth === 0 && kDepth === 0 && aDepth === 0) {
+        closeParen = scan;
+        break;
+      }
+      if (ch === "}") bDepth += 1;
+      else if (ch === "{") {
+        if (bDepth === 0) break;
+        bDepth -= 1;
+      } else if (ch === "]") kDepth += 1;
+      else if (ch === "[") {
+        if (kDepth === 0) break;
+        kDepth -= 1;
+      } else if (ch === ">" && masked[scan - 1] !== "=") aDepth += 1;
+      else if (ch === "<") {
+        if (aDepth === 0) break;
+        aDepth -= 1;
+      } else if ((ch === ";" || ch === ",") && bDepth === 0 && kDepth === 0 && aDepth === 0) {
+        break;
+      }
+      scan -= 1;
+    }
+    if (closeParen !== -1) {
+      let depth = 0;
+      let openParen = -1;
+      for (let k = closeParen; k >= 0; k -= 1) {
+        if (masked[k] === ")") depth += 1;
+        else if (masked[k] === "(") {
+          depth -= 1;
+          if (depth === 0) {
+            openParen = k;
+            break;
+          }
+        }
+      }
+      if (openParen !== -1) {
+        for (const ident of extractParamIdents(masked.slice(openParen + 1, closeParen))) {
+          bindings.push({
+            ident,
+            method: null,
+            declOffset: openParen,
+            blockStart: Math.min(openParen, scopeStart),
+            blockEnd: scopeEnd,
+          });
+        }
+      }
+    }
+  }
+
+  return bindings;
+}
+
+function splitSingleArrayArg(argSlice: string): string[] | null {
+  let start = 0;
+  let end = argSlice.length - 1;
+  while (start <= end && /\s/.test(argSlice[start])) start += 1;
+  while (end >= start && /\s/.test(argSlice[end])) end -= 1;
+  if (start > end || argSlice[start] !== "[" || argSlice[end] !== "]") return null;
+
+  let pDepth = 0;
+  let bDepth = 0;
+  let kDepth = 0;
+  const elems: string[] = [];
+  let elemStart = start + 1;
+  for (let i = start; i <= end; i += 1) {
+    const ch = argSlice[i];
+    if (ch === "[") {
+      kDepth += 1;
+    } else if (ch === "]") {
+      kDepth -= 1;
+      if (kDepth === 0 && i < end) {
+        // `[...]` closed before end of argument list (e.g. `[...].map(...)` or `[a], opts`)
+        return null;
+      }
+    } else if (ch === "(") {
+      pDepth += 1;
+    } else if (ch === ")") {
+      pDepth = Math.max(0, pDepth - 1);
+    } else if (ch === "{") {
+      bDepth += 1;
+    } else if (ch === "}") {
+      bDepth = Math.max(0, bDepth - 1);
+    } else if (ch === "," && kDepth === 1 && pDepth === 0 && bDepth === 0) {
+      const seg = argSlice.slice(elemStart, i).trim();
+      if (seg.length > 0) elems.push(seg);
+      elemStart = i + 1;
+    }
+  }
+  const tail = argSlice.slice(elemStart, end).trim();
+  if (tail.length > 0) elems.push(tail);
+  return elems;
+}
+
+const STANDALONE_IDENT_RE = /(?<!(?:\?\.|\.)\s*)\b([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
+const AWAITED_RECEIVER_SUFFIX_RE =
+  /\bawait\s*(?:\(\s*)*(?:(?:this|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\([^()]*\)\s*)?(?:\?\.|\.)\s*)*(?:(?:this|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\([^()]*\)\s*)?)?$/;
+
+function resolveRpcAliasInSlice(
+  slice: string,
+  spanStart: number,
+  scopedBindings: readonly ScopedRpcBinding[]
+): string | null {
+  if (scopedBindings.length === 0) return null;
+  for (const idMatch of slice.matchAll(STANDALONE_IDENT_RE)) {
+    const ident = idMatch[1];
+    let best: ScopedRpcBinding | null = null;
+    for (const b of scopedBindings) {
+      if (
+        b.ident === ident &&
+        b.declOffset < spanStart &&
+        b.blockStart <= spanStart &&
+        spanStart <= b.blockEnd
+      ) {
+        if (
+          !best ||
+          b.blockEnd - b.blockStart < best.blockEnd - best.blockStart ||
+          (b.blockEnd - b.blockStart === best.blockEnd - best.blockStart &&
+            b.declOffset > best.declOffset)
+        ) {
+          best = b;
+        }
+      }
+    }
+    if (best?.method) return best.method;
+  }
+  return null;
+}
+
+function findCombinatorBurstMethod(
+  argSlice: string,
+  spanStart: number,
+  rpcCallRe: RegExp,
+  scopedBindings: readonly ScopedRpcBinding[],
+  fallbackMethod: string
+): string | null {
+  const arrayElems = splitSingleArrayArg(argSlice);
+  if (arrayElems === null) {
+    rpcCallRe.lastIndex = 0;
+    const directHit = rpcCallRe.exec(argSlice);
+    if (directHit) return directHit[1] ?? fallbackMethod;
+    return resolveRpcAliasInSlice(argSlice, spanStart, scopedBindings);
+  }
+
+  let inFlight = 0;
+  let firstMethod: string | null = null;
+  for (const elem of arrayElems) {
+    const aliasHit = resolveRpcAliasInSlice(elem, spanStart, scopedBindings);
+    if (aliasHit) return firstMethod ?? aliasHit;
+
+    const isSpread = elem.startsWith("...");
+    rpcCallRe.lastIndex = 0;
+    const matches = [...elem.matchAll(rpcCallRe)];
+    for (const m of matches) {
+      const method = m[1] ?? fallbackMethod;
+      if (!firstMethod) firstMethod = method;
+      const prefix = elem.slice(0, m.index ?? 0);
+      if (isSpread || /=>|\bfunction\b/.test(prefix)) {
+        return firstMethod;
+      }
+      if (matches.length === 1 && AWAITED_RECEIVER_SUFFIX_RE.test(prefix)) {
+        if (inFlight + 1 >= 2) return firstMethod;
+      } else {
+        inFlight += 1;
+        if (inFlight >= 2) return firstMethod;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Static source guard detecting unserialized parallel `Promise.all` / `Promise.allSettled`
+ * bursts that invoke `.callTool(`, `.callServerTool(`, or `.callServerToolWithMetrics(`
+ * concurrently instead of routing through a `maxInFlight = 1` single-flight queue.
+ */
+export function checkRpcSerialization(
+  source: string,
+  options: RpcSerializationOptions = {}
+): RpcSerializationResult {
+  if (typeof source !== "string") {
+    return {
+      ok: false,
+      violations: [],
+      errors: ["Invalid RPC serialization source: expected a string."],
+    };
+  }
+
+  const methodList = [...(options.methods ?? DEFAULT_RPC_METHODS)];
+  if (methodList.length === 0) {
+    return {
+      ok: false,
+      violations: [],
+      errors: ["Invalid RPC serialization options.methods: expected at least one method identifier."],
+    };
+  }
+  for (const name of methodList) {
+    if (typeof name !== "string" || !JS_IDENT_RE.test(name)) {
+      return {
+        ok: false,
+        violations: [],
+        errors: [`Invalid RPC method identifier "${String(name)}" in options.methods.`],
+      };
+    }
+  }
+
+  const labelPrefix = options.fileName ? `${options.fileName}:` : "line ";
+  const masked = maskJsNonCode(source);
+
+  interface PromiseCombinatorSpan {
+    combinator: "Promise.all" | "Promise.allSettled";
+    start: number;
+    openParen: number;
+    closeParen: number;
+    children: number[];
+  }
+
+  const spans: PromiseCombinatorSpan[] = [];
+  const spanStack: number[] = [];
+  const combinatorRe = /\bPromise\s*\.\s*(allSettled|all)\b/g;
+  for (const m of masked.matchAll(combinatorRe)) {
+    const start = m.index ?? 0;
+    const afterName = start + m[0].length;
+    const openParen = skipOptionalTypeArgs(masked, afterName);
+    if (masked[openParen] !== "(") continue;
+    const closeParen = findMatchingCloseParen(masked, openParen);
+    if (closeParen === -1) continue;
+    while (spanStack.length > 0 && spans[spanStack[spanStack.length - 1]].closeParen < start) {
+      spanStack.pop();
+    }
+    const idx = spans.length;
+    spans.push({
+      combinator: m[1] === "allSettled" ? "Promise.allSettled" : "Promise.all",
+      start,
+      openParen,
+      closeParen,
+      children: [],
+    });
+    if (spanStack.length > 0) {
+      spans[spanStack[spanStack.length - 1]].children.push(idx);
+    }
+    spanStack.push(idx);
+  }
+
+  if (spans.length === 0) {
+    return { ok: true, violations: [], errors: [] };
+  }
+
+  const methodAlt = methodList.map(escapeRegExp).join("|");
+  const rpcCallRe = new RegExp(
+    `(?<!\\bfunction\\s+)(?:(?:\\?\\.|\\.)\\s*|\\b)(${methodAlt})\\s*(?:<[^;{}()]*>\\s*)?\\(`,
+    "g"
+  );
+  const scopedBindings = collectScopedRpcBindings(masked, rpcCallRe);
+
+  const violations: RpcBurstViolation[] = [];
+  const errors: string[] = [];
+
+  for (let idx = 0; idx < spans.length; idx += 1) {
+    const span = spans[idx];
+    // Mask direct child Promise.all / Promise.allSettled spans in O(children) so nested bursts report at their innermost site.
+    const chars = masked.slice(span.openParen + 1, span.closeParen).split("");
+    for (const childIdx of span.children) {
+      const inner = spans[childIdx];
+      const relStart = inner.start - (span.openParen + 1);
+      const relEnd = Math.min(chars.length, inner.closeParen + 1 - (span.openParen + 1));
+      for (let k = Math.max(0, relStart); k < relEnd; k += 1) chars[k] = " ";
+    }
+    const argSlice = chars.join("");
+
+    const hitMethod = findCombinatorBurstMethod(
+      argSlice,
+      span.start,
+      rpcCallRe,
+      scopedBindings,
+      methodList[0]
+    );
+
+    if (hitMethod) {
+      const line = lineNumberAt(source, span.start);
+      const snippet = previewText(source.slice(span.start, Math.min(span.closeParen + 1, span.start + 120)), 72);
+      violations.push({
+        line,
+        combinator: span.combinator,
+        method: hitMethod,
+        snippet,
+      });
+      errors.push(
+        `Unserialized parallel RPC burst at ${labelPrefix}${line}: ${span.combinator}(...) invokes ${hitMethod}() concurrently ("${snippet}") — serialize host tool calls through a maxInFlight = 1 queue instead.`
+      );
+    }
+  }
+
+  return { ok: errors.length === 0, violations, errors };
+}
+
+/**
+ * Throws an Error if `source` contains unserialized parallel `Promise.all` / `Promise.allSettled` RPC bursts.
+ */
+export function assertRpcSerialization(
+  source: string,
+  options: RpcSerializationOptions = {}
+): RpcSerializationResult {
+  const report = checkRpcSerialization(source, options);
+  if (!report.ok) {
+    throw new Error(`RPC serialization gate failed:\n- ${report.errors.join("\n- ")}`);
+  }
+  return report;
+}
+
+// CLI entrypoint: `node panel/guard.ts <panel.html> [--max-bytes 10485760] [--allow-empty-app-root] [--forbid-parallel-rpc]`
 const isMain =
   typeof process !== "undefined" &&
   Boolean(process.argv[1]) &&
@@ -630,6 +1561,7 @@ if (isMain) {
   let filePath: string | null = null;
   let maxBytes = DEFAULT_MAX_BYTES;
   let allowEmptyAppRoot = false;
+  let forbidParallelRpcBursts = false;
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === "--max-bytes") {
       if (!args[i + 1]) {
@@ -645,6 +1577,8 @@ if (isMain) {
       i += 1;
     } else if (args[i] === "--allow-empty-app-root") {
       allowEmptyAppRoot = true;
+    } else if (args[i] === "--forbid-parallel-rpc") {
+      forbidParallelRpcBursts = true;
     } else if (args[i].startsWith("-")) {
       console.error(`Error: unknown option: ${args[i]}`);
       process.exit(2);
@@ -657,11 +1591,11 @@ if (isMain) {
     }
   }
   if (!filePath) {
-    console.error("Usage: node panel/guard.ts <panel.html> [--max-bytes 10485760] [--allow-empty-app-root]");
+    console.error("Usage: node panel/guard.ts <panel.html> [--max-bytes 10485760] [--allow-empty-app-root] [--forbid-parallel-rpc]");
     process.exit(2);
   }
   const html = fs.readFileSync(filePath, "utf8");
-  const report = checkPanelInvariants(html, { maxBytes, allowEmptyAppRoot });
+  const report = checkPanelInvariants(html, { maxBytes, allowEmptyAppRoot, forbidParallelRpcBursts });
   for (const w of report.warnings) console.warn(`[warn] ${w}`);
   if (!report.ok) {
     console.error(`FAIL ${filePath} (${report.bytes} B):`);
