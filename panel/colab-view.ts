@@ -529,16 +529,19 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
     if (!emb()) throw OA(new Error(""), { code: BNT }) as RpcError;
     if (!hst() && host.connectBridge) { if (await host.connectBridge()) epoch += 1; }
     if (destroyed) throw OA(new Error(""), { code: BNT }) as RpcError;
-    if (!(connOk = hst())) throw OA(new Error(""), { code: BNT }) as RpcError;
-    const epk = epoch, res = await host.callTool(tool, args), d = parseR(res);
-    if (res?.isError) throw OA(new Error(d?.error || res.content?.[0]?.text || ""), { code: d?.kind || CLE, loc: d?.localized }) as RpcError;
+    const epk = epoch;
+    if (!(connOk = hst())) throw OA(new Error(""), { code: BNT, epk }) as RpcError;
+    let res: ColabMcpToolResult | undefined;
+    try { res = await host.callTool(tool, args); } catch (e) { throw OA(e instanceof Error ? e : new Error(ST(e)), { epk }); }
+    const d = parseR(res);
+    if (res?.isError) throw OA(new Error(d?.error || res.content?.[0]?.text || ""), { code: d?.kind || CLE, loc: d?.localized, epk }) as RpcError;
     return { d, epk };
   }
   const errCode = (e: RpcError, fb: string): string => e.code || (/^Timeout:/i.test(e.message || "") ? "bridge_timeout" : fb);
   const pollFlight = createSingleFlightPoller(async (force) => {
     if (embedded || destroyed) return;
     if (pollT !== null) { CT(pollT); pollT = null; }
-    const seq = ++pollSeq, dg = downGen; busy = true; swEl.classList.add("on"); const t0 = nowMs();
+    const seq = ++pollSeq, dg = downGen, reqEp = epoch; busy = true; swEl.classList.add("on"); const t0 = nowMs();
     try {
       const { d: p, epk } = await rpc(CM("app_poll"), { since_rev: (force || snapFromCache || !!snap?.partial) ? null : (snap?.rev ?? null), force });
       if (destroyed || seq !== pollSeq || dg !== downGen || epk !== epoch) return;
@@ -547,8 +550,9 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
       if (p && !p.unchanged && p.rev != null) applySnap(p as ColabSnap, epk);
       if (wasDown) { bnr = null; dimErr = null; syncBnr(); flash(t("reconnected")); }
     } catch (e) {
-      if (destroyed || seq !== pollSeq) return;
-      const err = e as RpcError; failCount += 1; if (failCount >= 3) { down = true; dimErr = null; } else if (force) showErr(errCode(err, CLE), err.message || ST(err), err.loc, 1);
+      const err = e as RpcError & { epk?: number };
+      if (destroyed || seq !== pollSeq || dg !== downGen || (err.epk ?? reqEp) !== epoch) return;
+      failCount += 1; if (failCount >= 3) { down = true; dimErr = null; } else if (force) showErr(errCode(err, CLE), err.message || ST(err), err.loc, 1);
     } finally {
       if (seq === pollSeq) { busy = false; swEl.classList.remove("on"); }
     }
