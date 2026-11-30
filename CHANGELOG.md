@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.12...v0.4.0) (2026-11-30)
+
+
+### Features
+
+* **panel:** extract shared mountColabView for Agy Deck embedding ([#44](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/44)) ([5b519d2](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/5b519d2b5ccd4eac2c961b083b05101ca070279b))
+
 ## [0.3.12](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.11...v0.3.12) (2026-11-30)
 
 
