@@ -3044,7 +3044,8 @@ impl ColabCoordinator {
             self.real_backend.invalidate_credentials(None);
             saved
         };
-        self.tunnels.close_all();
+        self.tunnels
+            .close_other_accounts(account_id, mode == BackendMode::Mock);
         self.set_accounts(mode, registry.clone());
         Ok(registry)
     }
@@ -3189,7 +3190,8 @@ impl ColabCoordinator {
                 Ok(registry)
             })?;
             if registry.active_id != previous.active_id {
-                self.tunnels.close_all();
+                self.tunnels
+                    .close_other_accounts(&registry.active_id, mode == BackendMode::Mock);
             }
             self.real_backend.invalidate_credentials(Some(account_id));
             registry
