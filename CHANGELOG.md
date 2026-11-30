@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.9](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.8...v0.3.9) (2026-11-30)
+
+
+### Bug Fixes
+
+* **tunnels:** preserve target-account tunnels on account switch ([#35](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/35)) ([76433a7](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/76433a7b836f83de754f1ae506461e96d76a7851))
+
 ## [0.3.8](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.7...v0.3.8) (2026-11-30)
 
 
