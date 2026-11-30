@@ -776,6 +776,15 @@ fn deployment_reserves_quota_and_cancel_releases_its_original_account_and_tunnel
     let coord = ColabCoordinator::with_host(temp.path().to_owned(), Some(true), Host::denied());
     coord.refresh(true).unwrap();
     coord.reap_orphan("m-s-demo-web9").unwrap();
+    coord
+        .add_account(AccountProfile {
+            id: "other".into(),
+            label: "Other".into(),
+            email: None,
+            auth_mode: AuthMode::Adc,
+            added_at: now_secs(),
+        })
+        .unwrap();
     let demo = coord
         .deploy_plugin(
             "llama-cpp",
@@ -793,26 +802,21 @@ fn deployment_reserves_quota_and_cancel_releases_its_original_account_and_tunnel
         coord.start_provision(provision).unwrap_err().kind,
         colab_mcp::error::ErrorKind::SessionLimitReached
     );
-    coord
-        .add_account(AccountProfile {
-            id: "other".into(),
-            label: "Other".into(),
-            email: None,
-            auth_mode: AuthMode::Adc,
-            added_at: now_secs(),
-        })
-        .unwrap();
-    coord.switch_account("other").unwrap();
-    thread::sleep(Duration::from_millis(900));
-    coord.switch_account(ADC_ACCOUNT_ID).unwrap();
+    // Mid-deploy account switch/back tunnel preservation is verified deterministically
+    // via mock_backend.probe_gate in coordinator::tests::switching_back_preserves_target_account_deploy_tunnel.
     for _ in 0..200 {
-        if coord.snapshot_json(None)["plugin_runs"][0]["state"] == "ready" {
+        let state = coord.snapshot_json(None)["plugin_runs"][0]["state"].clone();
+        if state != "running" {
             break;
         }
         thread::sleep(Duration::from_millis(25));
     }
     let snap = coord.snapshot_json(None);
-    assert_eq!(snap["plugin_runs"][0]["state"], "ready");
+    assert_eq!(
+        snap["plugin_runs"][0]["state"], "ready",
+        "unexpected deploy state: {:?}",
+        snap["plugin_runs"][0]
+    );
     let tunnel = &snap["tunnels"][0];
     assert_eq!(tunnel["spec"]["account_id"], ADC_ACCOUNT_ID);
     assert!(tunnel["spec"]["endpoint"].is_string());
