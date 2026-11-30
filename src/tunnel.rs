@@ -450,11 +450,44 @@ impl TunnelManager {
         closed
     }
 
-    pub(crate) fn close_other_accounts(&self, keep_account: &str, mock: bool) -> usize {
+    pub(crate) fn close_other_accounts(
+        &self,
+        keep_account: &str,
+        keep_auth: AuthMode,
+        mock: bool,
+    ) -> usize {
         let mut guard = self.tunnels.lock().unwrap();
         let mut closed = 0;
         for t in guard.values_mut() {
-            if (t.mock != mock || t.info.spec.account_id != keep_account)
+            if (t.mock != mock
+                || t.info.spec.account_id != keep_account
+                || t.info.spec.auth_mode != keep_auth)
+                && !t.info.state.is_terminal()
+            {
+                t.cancel.cancel();
+                t.info.state = TunnelState::Stopped;
+                t.info.healthy = None;
+                closed += 1;
+            }
+        }
+        if closed != 0 {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        closed
+    }
+
+    pub(crate) fn close_mismatched_auth(
+        &self,
+        account_id: &str,
+        expected_auth: AuthMode,
+        mock: bool,
+    ) -> usize {
+        let mut guard = self.tunnels.lock().unwrap();
+        let mut closed = 0;
+        for t in guard.values_mut() {
+            if t.mock == mock
+                && t.info.spec.account_id == account_id
+                && t.info.spec.auth_mode != expected_auth
                 && !t.info.state.is_terminal()
             {
                 t.cancel.cancel();
@@ -773,11 +806,32 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(mgr.close_other_accounts("adc-default", true), 1);
+        let stale_auth = mgr
+            .open(
+                TunnelSpec {
+                    account_id: "adc-default".into(),
+                    endpoint: Some("m-s-demo-c".into()),
+                    auth_mode: AuthMode::OAuth2,
+                    session: "s3".into(),
+                    local_port: 18091,
+                    remote_port: 8002,
+                    health_path: Some("/health".into()),
+                },
+                true,
+                None,
+                PathBuf::new(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            mgr.close_other_accounts("adc-default", AuthMode::Adc, true),
+            2
+        );
         assert_eq!(mgr.get(kept.id).unwrap().state, TunnelState::Up);
         assert_eq!(mgr.get(other.id).unwrap().state, TunnelState::Stopped);
+        assert_eq!(mgr.get(stale_auth.id).unwrap().state, TunnelState::Stopped);
 
-        assert_eq!(mgr.close_other_accounts("other", true), 1);
+        assert_eq!(mgr.close_other_accounts("other", AuthMode::Adc, true), 1);
         assert_eq!(mgr.get(kept.id).unwrap().state, TunnelState::Stopped);
         assert_eq!(mgr.active_count(), 0);
     }

@@ -2904,12 +2904,14 @@ impl ColabCoordinator {
         if updated.backend_mode != previous.backend_mode {
             self.tunnels.close_all();
         }
+        let mut changed_real_auth = None;
         {
             let mut state = self.state.lock().unwrap();
             if let Some(real) = real_settings {
                 if real.auth_mode != state.real_settings.auth_mode {
                     self.real_backend
                         .invalidate_credentials(Some(ADC_ACCOUNT_ID));
+                    changed_real_auth = Some(real.auth_mode);
                 }
                 state.real_settings = real;
                 state.settings_stamp = self.settings_store.stamp();
@@ -2922,6 +2924,10 @@ impl ColabCoordinator {
             }
             state.settings = updated.clone();
             state.config_changed();
+        }
+        if let Some(next_auth) = changed_real_auth {
+            self.tunnels
+                .close_mismatched_auth(ADC_ACCOUNT_ID, next_auth, false);
         }
         self.restore_deploys();
         self.publish();
@@ -3044,8 +3050,18 @@ impl ColabCoordinator {
             self.real_backend.invalidate_credentials(None);
             saved
         };
+        let keep_auth = registry
+            .get(account_id)
+            .map(|profile| {
+                if profile.id == ADC_ACCOUNT_ID {
+                    default_auth
+                } else {
+                    profile.auth_mode
+                }
+            })
+            .unwrap_or(default_auth);
         self.tunnels
-            .close_other_accounts(account_id, mode == BackendMode::Mock);
+            .close_other_accounts(account_id, keep_auth, mode == BackendMode::Mock);
         self.set_accounts(mode, registry.clone());
         Ok(registry)
     }
@@ -3190,8 +3206,21 @@ impl ColabCoordinator {
                 Ok(registry)
             })?;
             if registry.active_id != previous.active_id {
-                self.tunnels
-                    .close_other_accounts(&registry.active_id, mode == BackendMode::Mock);
+                let keep_auth = registry
+                    .active()
+                    .map(|profile| {
+                        if profile.id == ADC_ACCOUNT_ID {
+                            default_auth
+                        } else {
+                            profile.auth_mode
+                        }
+                    })
+                    .unwrap_or(default_auth);
+                self.tunnels.close_other_accounts(
+                    &registry.active_id,
+                    keep_auth,
+                    mode == BackendMode::Mock,
+                );
             }
             self.real_backend.invalidate_credentials(Some(account_id));
             registry
@@ -5355,6 +5384,93 @@ mod tests {
         let snapshot = coord.snapshot_json(None);
         assert_eq!(snapshot["usage"]["balance_cu"], 4.0);
         assert_eq!(snapshot["usage"]["projected_balance_cu"], 0.0);
+        coord.shutdown();
+    }
+
+    #[test]
+    fn switching_back_preserves_target_account_deploy_tunnel() {
+        let tmp = PrivateDir::new(&std::env::temp_dir(), "switch-back-tunnel").unwrap();
+        let coord = ColabCoordinator::with_host(tmp.path().to_owned(), Some(true), Host::denied());
+        coord.refresh(true).unwrap();
+        coord.reap_orphan("m-s-demo-web9").unwrap();
+        coord
+            .add_account(AccountProfile {
+                id: "other".into(),
+                label: "Other".into(),
+                email: None,
+                auth_mode: AuthMode::Adc,
+                added_at: now_secs(),
+            })
+            .unwrap();
+
+        // Hold probe_hardware so switching away to "other" is guaranteed to happen
+        // strictly before the deploy worker can open its ADC tunnel.
+        let gate = coord.mock_backend.probe_gate.lock().unwrap();
+        let run = coord
+            .deploy_plugin(
+                "llama-cpp",
+                None,
+                Some(Accelerator::G4),
+                BTreeMap::from([
+                    ("repo".into(), json!("unsloth/Qwen3-32B-GGUF")),
+                    ("port".into(), json!(18092)),
+                ]),
+            )
+            .unwrap();
+        coord.switch_account("other").unwrap();
+        drop(gate);
+
+        // Wait until the deploy worker has created the target-account tunnel while "other" is active.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if coord
+                .tunnels
+                .list_for(ADC_ACCOUNT_ID, true)
+                .iter()
+                .any(|tunnel| tunnel.spec.remote_port == 18092)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "deploy tunnel was not opened for original account"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Switching back to ADC_ACCOUNT_ID must keep its own tunnel up and let the deploy succeed.
+        coord.switch_account(ADC_ACCOUNT_ID).unwrap();
+        let ready_deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let snap = coord.snapshot_json(None);
+            if let Some(entry) = snap["plugin_runs"]
+                .as_array()
+                .and_then(|runs| runs.iter().find(|r| r["run_id"] == run.run_id))
+            {
+                if entry["state"] != "running" {
+                    assert_eq!(
+                        entry["state"], "ready",
+                        "unexpected deploy state: {entry:?}"
+                    );
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < ready_deadline,
+                "deploy did not reach ready state"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let snap = coord.snapshot_json(None);
+        let tunnel = snap["tunnels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["spec"]["remote_port"] == 18092)
+            .expect("target-account tunnel missing");
+        assert_eq!(tunnel["spec"]["account_id"], ADC_ACCOUNT_ID);
+        assert_eq!(tunnel["state"]["state"], "up");
         coord.shutdown();
     }
 }
