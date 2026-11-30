@@ -1,10 +1,11 @@
 import { App, type ThemePreference } from "./kit/bridge.ts";
-import { readCachedSnap, selectBootHydration, writeCachedSnap, type StorageLike } from "./sync.ts";
+import { createHostRpcGate, readCachedSnap, selectBootHydration, writeCachedSnap, type StorageLike } from "./sync.ts";
 import { mountColabView, type ColabMcpToolResult, type ColabSnap } from "./colab-view.ts";
 
 const doc = document, win = window;
 const getStorage = (): StorageLike | null => { try { return typeof localStorage !== "undefined" ? localStorage : null; } catch { return null; } };
 const bridge = App({ name: "colab-mcp", version: "0.2.3" });
+const rpcGate = createHostRpcGate();
 const emb = (): boolean => !!(win.parent && win.parent !== win);
 const bootSnap = (win as Window & { __COLAB_BOOT__?: ColabSnap }).__COLAB_BOOT__;
 const bootPick = selectBootHydration(bootSnap, readCachedSnap<ColabSnap>(getStorage()));
@@ -14,6 +15,7 @@ const view = mountColabView(root, {
   doc,
   win,
   embedded: false,
+  rpcGate,
   initialBoot: bootPick.snap,
   fromCache: bootPick.fromCache,
   freshBoot: bootPick.freshBoot,

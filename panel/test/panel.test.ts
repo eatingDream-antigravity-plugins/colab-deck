@@ -8,6 +8,7 @@ import { App, applyHostContext, LATEST_PROTOCOL_VERSION } from "../kit/bridge.ts
 import {
   adaptPollDelay,
   canSchedulePoll,
+  createHostRpcGate,
   createSingleFlightPoller,
   readCachedSnap,
   selectBootHydration,
@@ -325,18 +326,20 @@ test("theme radiogroup implements WAI-ARIA arrow navigation, roving tabindex, an
   assert.ok(touchRule.includes(".ch") && touchRule.includes(".tb"), "mobile touch-target min-height:34px must include .ch and .tb");
 });
 
-test("single-flight poller enforces maxInFlight === 1 and coalesces overlapping forced polls", async () => {
+test("single-flight host RPC gate enforces maxInFlight === 1 across concurrent act() and poller.trigger()", async (t) => {
   let inFlight = 0;
   let maxInFlight = 0;
   let settledCount = 0;
-  const calls: boolean[] = [];
+  const calls: string[] = [];
   const gates: Array<() => void> = [];
+  const rpcGate = createHostRpcGate();
 
   const poller = createSingleFlightPoller(
     async (force) => {
-      calls.push(force);
+      calls.push(`poll:${force}`);
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
+      assert.equal(rpcGate.inFlightCount(), 1);
       await new Promise<void>((resolve) => {
         gates.push(resolve);
       });
@@ -344,29 +347,52 @@ test("single-flight poller enforces maxInFlight === 1 and coalesces overlapping 
     },
     () => {
       settledCount += 1;
-    }
+    },
+    rpcGate
   );
+  const act = (label: string): Promise<string> =>
+    rpcGate.runAction(async () => {
+      calls.push(`act:${label}`);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      assert.equal(rpcGate.inFlightCount(), 1);
+      await new Promise<void>((resolve) => {
+        gates.push(resolve);
+      });
+      inFlight -= 1;
+      return label;
+    });
 
-  // Start background poll(false); concurrent non-force is dropped, multiple forced calls coalesce to 1 queued force.
+  // 1. Start background poll(false); concurrent non-force is dropped, concurrent act() + forced polls never overlap!
   const p1 = poller.trigger(false);
   assert.equal(poller.isBusy(), true);
   assert.equal(poller.hasQueuedForce(), false);
 
-  await poller.trigger(false);
+  void poller.trigger(false);
   assert.equal(calls.length, 1);
   assert.equal(poller.hasQueuedForce(), false);
 
-  await poller.trigger(true);
-  await poller.trigger(true);
-  assert.equal(calls.length, 1, "forced poll must not overlap in-flight poll");
+  const a1 = act("stop");
+  void poller.trigger(true);
+  void poller.trigger(true);
+  assert.equal(calls.length, 1, "concurrent act() and forced poll must wait while poll(false) is in flight");
   assert.equal(poller.hasQueuedForce(), true);
   assert.equal(maxInFlight, 1);
 
-  // Release first poll -> queued force poll runs automatically without calling onSettled prematurely.
+  // Release first poll -> priority action lane runs act("stop") BEFORE queued forced poll!
   gates.shift()!();
-  await p1;
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
   assert.equal(settledCount, 0);
-  assert.deepEqual(calls, [false, true]);
+  assert.deepEqual(calls, ["poll:false", "act:stop"]);
+  assert.equal(maxInFlight, 1);
+  assert.equal(inFlight, 1);
+
+  // Release act("stop") -> queued forced poll runs once!
+  gates.shift()!();
+  await a1;
+  await p1;
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(calls, ["poll:false", "act:stop", "poll:true"]);
   assert.equal(maxInFlight, 1);
   assert.equal(poller.isBusy(), true);
   assert.equal(poller.hasQueuedForce(), false);
@@ -378,8 +404,133 @@ test("single-flight poller enforces maxInFlight === 1 and coalesces overlapping 
   assert.equal(settledCount, 1);
   assert.equal(maxInFlight, 1);
 
-  // Verify colab-view.ts wires single-flight poller and never drops backend-mode forced polls when busy.
+  // 2. Reverse order: act() starts first, then poller.trigger(false) + poller.trigger(true) + second act() fire concurrently!
+  const a2 = act("provision");
+  assert.equal(inFlight, 1);
+  const p2 = poller.trigger(false);
+  void poller.trigger(true);
+  assert.equal(poller.hasQueuedForce(), true, "forced trigger while waiting on gate upgrades pending poll in place");
+  const a3 = act("extend");
+  assert.equal(maxInFlight, 1);
+  assert.deepEqual(calls.slice(3), ["act:provision"]);
+
+  gates.shift()!();
+  await a2;
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  assert.equal(maxInFlight, 1);
+  assert.deepEqual(calls.slice(3), ["act:provision", "act:extend"]);
+
+  gates.shift()!();
+  await a3;
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  assert.equal(maxInFlight, 1);
+  assert.deepEqual(calls.slice(3), ["act:provision", "act:extend", "poll:true"]);
+
+  gates.shift()!();
+  await p2;
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  assert.equal(inFlight, 0);
+  assert.equal(rpcGate.isBusy(), false);
+  assert.equal(settledCount, 2);
+  assert.equal(maxInFlight, 1);
+
+  // 3. End-to-end standalone mountColabView check: act() mutation + bootPoll()/refresh never overlap over callTool!
+  const { mountColabView } = await import("../colab-view.ts");
+  type El = { tagName: string; className: string; textContent: string; value: string; checked: boolean; hidden: boolean; name: string; type: string; style: Record<string, string>; dataset: Record<string, string>; attrs: Map<string, string>; children: El[]; listeners: Map<string, Array<(e?: any) => void>>; parent: El | null; append(...ns: any[]): void; replaceChildren(...ns: any[]): void; insertBefore(n: any, r: any): any; remove(): void; focus(): void; click(): void; setAttribute(k: string, v: string): void; getAttribute(k: string): string | null; removeAttribute(k: string): void; classList: { add(c: string): void; remove(c: string): void; toggle(c: string, f?: boolean): void }; addEventListener(e: string, fn: (ev?: any) => void): void; removeEventListener(e: string, fn: (ev?: any) => void): void; querySelector(s: string): El | null; querySelectorAll(s: string): El[]; closest(s: string): El | null; };
+  const mk = (tag: string): El => {
+    const attrs = new Map<string, string>(), ls = new Map<string, Array<(e?: any) => void>>(), cls = new Set<string>();
+    const el: El = {
+      tagName: tag.toLowerCase(), value: "", checked: false, hidden: false, name: "", type: "", textContent: "", style: {}, dataset: {}, attrs, children: [], listeners: ls, parent: null,
+      get className() { return [...cls].join(" "); }, set className(v: string) { cls.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((c) => cls.add(c)); },
+      classList: { add(c) { cls.add(c); }, remove(c) { cls.delete(c); }, toggle(c, f) { (f ?? !cls.has(c)) ? cls.add(c) : cls.delete(c); } },
+      focus() {}, click() {},
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k.startsWith("data-")) el.dataset[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = String(v); },
+      getAttribute(k) { return attrs.get(k) ?? null; }, removeAttribute(k) { attrs.delete(k); },
+      append(...ns) { for (const n of ns) if (n && typeof n === "object") { n.parent = el; el.children.push(n); } },
+      replaceChildren(...ns) { el.children.length = 0; el.append(...ns); },
+      insertBefore(n, r) { n.parent = el; const i = r ? el.children.indexOf(r) : -1; i < 0 ? el.children.push(n) : el.children.splice(i, 0, n); return n; },
+      remove() { if (el.parent) el.parent.children = el.parent.children.filter((c) => c !== el); },
+      addEventListener(e, fn) { if (!ls.has(e)) ls.set(e, []); ls.get(e)!.push(fn); },
+      removeEventListener(e, fn) { ls.set(e, (ls.get(e) || []).filter((f) => f !== fn)); },
+      closest(s) { let c: El | null = el; const m = s.match(/^\[([a-z-]+)\]$/i); while (c) { if (m && (c.getAttribute(m[1]) != null || (m[1].startsWith("data-") && m[1].slice(5) in c.dataset))) return c; c = c.parent; } return null; },
+      querySelector(s) { return el.querySelectorAll(s)[0] || null; },
+      querySelectorAll(s) {
+        const res: El[] = [], want = s.split(",").map((x) => x.trim().toLowerCase());
+        const walk = (n: El) => { for (const c of n.children) { if (want.includes(c.tagName) || (s === ".fb" && c.className.split(/\s+/).includes("fb"))) res.push(c); walk(c); } };
+        walk(el); return res;
+      },
+    };
+    return el;
+  };
+  let viewInFlight = 0;
+  let viewMaxInFlight = 0;
+  const viewCalls: Array<{ tool: string; args: Record<string, unknown>; resolve: (rev: number) => void }> = [];
+  const root = mk("div");
+  const standaloneGate = createHostRpcGate();
+  const view = mountColabView(root as unknown as HTMLElement, {
+    doc: { hidden: false, documentElement: mk("html"), createElement: mk, createElementNS: (_: string, tg: string) => mk(tg), getElementById: () => null, addEventListener() {}, removeEventListener() {} } as unknown as Document,
+    win: { parent: {} } as unknown as Window,
+    embedded: false,
+    rpcGate: standaloneGate,
+    initialLang: "zh-CN",
+    initialReady: true,
+    initialCanCallTools: true,
+    initialBoot: { rev: 5, backend_mode: "mock", usage: { projected_balance_cu: 90 }, sessions: [] },
+    callTool: (tool, args) => {
+      viewInFlight += 1;
+      viewMaxInFlight = Math.max(viewMaxInFlight, viewInFlight);
+      return new Promise((resolve) => {
+        viewCalls.push({
+          tool,
+          args,
+          resolve: (rev) => {
+            viewInFlight -= 1;
+            resolve({ structuredContent: { rev, backend_mode: "mock", sessions: [] } });
+          },
+        });
+      });
+    },
+  });
+  t.after(() => view.destroy());
+
+  // Start background bootPoll -> colab_app_poll is in flight; fire EN locale act() + manual refresh concurrently!
+  view.bootPoll();
+  assert.equal(viewCalls.length, 1);
+  assert.equal(viewCalls[0].tool, "colab_app_poll");
+  assert.equal(viewInFlight, 1);
+
+  const scope = root.children[0];
+  const enBtn = scope.querySelectorAll("button").find((b) => b.dataset.a === "lg" && b.dataset.v === "en")!;
+  const rfBtn = scope.querySelectorAll("button").find((b) => b.dataset.a === "rf")!;
+  scope.listeners.get("click")?.[0]({ target: enBtn });
+  scope.listeners.get("click")?.[0]({ target: rfBtn });
+  assert.equal(viewCalls.length, 1, "act() and forced poll must wait while bootPoll is in flight");
+  assert.equal(viewMaxInFlight, 1);
+
+  viewCalls[0].resolve(6);
+  await new Promise<void>((r) => setTimeout(r, 0));
+  assert.equal(viewCalls.length, 2);
+  assert.equal(viewCalls[1].tool, "colab_app_settings", "act() mutation must run ahead of queued forced poll");
+  assert.equal(viewMaxInFlight, 1);
+
+  viewCalls[1].resolve(7);
+  await new Promise<void>((r) => setTimeout(r, 0));
+  assert.equal(viewCalls.length, 3);
+  assert.equal(viewCalls[2].tool, "colab_app_poll");
+  assert.equal(viewCalls[2].args.force, true);
+  assert.equal(viewMaxInFlight, 1);
+
+  viewCalls[2].resolve(7);
+  await new Promise<void>((r) => setTimeout(r, 0));
+  assert.equal(viewInFlight, 0);
+  assert.equal(viewMaxInFlight, 1);
+  view.destroy();
+
+  // Verify colab-view.ts and app.ts wire createHostRpcGate + createSingleFlightPoller
+  const appSrc = fs.readFileSync(path.join(panelDir, "app.ts"), "utf8");
   const viewSrc = fs.readFileSync(path.join(panelDir, "colab-view.ts"), "utf8");
+  assert.ok(appSrc.includes("createHostRpcGate("), "app.ts must instantiate shared createHostRpcGate");
+  assert.ok(viewSrc.includes("createHostRpcGate(") && viewSrc.includes("rpcGate.runAction("), "colab-view must gate act() via rpcGate.runAction");
   assert.ok(viewSrc.includes("createSingleFlightPoller("), "colab-view must serialize polls via createSingleFlightPoller");
   assert.ok(!viewSrc.includes("if (!busy) void poll(true)"), "backend_mode switch must queue poll(true) rather than dropping it when busy");
 });
