@@ -541,7 +541,7 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
     const seq = ++pollSeq, dg = downGen; busy = true; swEl.classList.add("on"); const t0 = nowMs();
     try {
       const { d: p, epk } = await rpc(CM("app_poll"), { since_rev: (force || snapFromCache || !!snap?.partial) ? null : (snap?.rev ?? null), force });
-      if (destroyed || seq !== pollSeq || dg !== downGen) return;
+      if (destroyed || seq !== pollSeq || dg !== downGen || epk !== epoch) return;
       ewmaRttMs = updateEwmaRtt(ewmaRttMs, nowMs() - t0, +(p?.server_ms ?? 0) || 0).ewmaRttMs;
       const wasDown = down; failCount = 0; down = false; lastSync = Date.now();
       if (p && !p.unchanged && p.rev != null) applySnap(p as ColabSnap, epk);
