@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: auto-merge-${{ github.repository }}
+  group: auto-merge-${{ github.repository }}-${{ github.event_name == 'pull_request_review_comment' && 'reply' || 'main' }}
   cancel-in-progress: false
 
 jobs:
@@ -89,7 +89,9 @@ jobs:
           }
 
           async function mintRepoAppToken() {
-            if (!appId || !appPem) return { token: fallbackToken, revoke: async () => {} };
+            if (!appId || !appPem) {
+              throw new Error("PIPELINE_APP_ID and PIPELINE_APP_PRIVATE_KEY secrets are required for auto-merge");
+            }
             const now = Math.floor(Date.now() / 1000);
             const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
             const unsigned = `${b64u({ alg: "RS256", typ: "JWT" })}.${b64u({ iat: now - 60, exp: now + 540, iss: appId })}`;
@@ -114,7 +116,14 @@ jobs:
             return {
               token: minted,
               revoke: async () => {
-                await ghRest("/installation/token", { token: minted, method: "DELETE" });
+                try {
+                  const r = await ghRest("/installation/token", { token: minted, method: "DELETE" });
+                  if (!r.ok && r.status !== 204) {
+                    console.warn(`Token revocation returned HTTP ${r.status}`);
+                  }
+                } catch (err) {
+                  console.warn(`Token revocation request failed: ${err?.message || err}`);
+                }
               },
             };
           }
@@ -147,8 +156,14 @@ jobs:
                 byKey.set(key, c);
                 continue;
               }
-              const prevTs = Date.parse(prev.startedAt || prev.createdAt || "") || (prev.databaseId || 0);
-              const nextTs = Date.parse(c.startedAt || c.createdAt || "") || (c.databaseId || 0);
+              const prevId = prev.databaseId || 0;
+              const nextId = c.databaseId || 0;
+              if (prevId && nextId && prevId !== nextId) {
+                if (nextId > prevId) byKey.set(key, c);
+                continue;
+              }
+              const prevTs = Date.parse(prev.startedAt || prev.createdAt || "") || 0;
+              const nextTs = Date.parse(c.startedAt || c.createdAt || "") || 0;
               if (nextTs >= prevTs) byKey.set(key, c);
             }
             return [...byKey.values()];
@@ -177,8 +192,9 @@ jobs:
                   if (submittedMs > 0 && cMs > 0 && cMs < submittedMs) return false;
                   const cBody = c?.body || "";
                   const low = cBody.toLowerCase();
-                  if (tag && low.includes(tag.toLowerCase())) return true;
-                  if (low.includes("outside diff") || low.includes("outside-diff")) return true;
+                  const affirmative = /\b(?:fixed|resolved|addressed|handled|dismissed|intentional|safe|by design|not a bug|n\/a)\b/i.test(cBody);
+                  if (tag && low.includes(tag.toLowerCase()) && affirmative) return true;
+                  if (!tag && (low.includes("outside diff") || low.includes("outside-diff")) && affirmative) return true;
                   return ALL_COMMENTS_FIXED_RE.test(cBody);
                 });
                 if (!disposed) return true;
@@ -189,8 +205,11 @@ jobs:
 
           function classifyDependabot(title, body) {
             const combined = `${title || ""}\n${body || ""}`;
+            if (/\bfrom\s+`?[0-9a-f]{7,40}`?\s+to\s+`?[0-9a-f]{7,40}`?(?!\.)\b/i.test(combined)) {
+              return { allow: true, reason: "Dependabot commit-SHA digest update" };
+            }
             const pairs = [];
-            const fromToRe = /\bfrom\s+`?v?(\d+)(?:\.(\d+))?(?:\.(\d+))?[^`\s]*`?\s+to\s+`?v?(\d+)(?:\.(\d+))?(?:\.(\d+))?[^`\s]*`?/gi;
+            const fromToRe = /\bfrom\s+`?v?(\d+)\.(\d+)(?:\.(\d+))?[^`\s]*`?\s+to\s+`?v?(\d+)\.(\d+)(?:\.(\d+))?[^`\s]*`?/gi;
             for (const m of combined.matchAll(fromToRe)) {
               pairs.push([Number(m[1]), Number(m[4])]);
             }
@@ -204,18 +223,26 @@ jobs:
             if (pairs.length > 0) {
               return { allow: true, reason: "Dependabot patch/minor update" };
             }
-            if (/\bfrom\s+[0-9a-f]{7,40}\s+to\s+[0-9a-f]{7,40}\b/i.test(combined)) {
-              return { allow: true, reason: "Dependabot commit-SHA digest update" };
-            }
             return { allow: false, reason: "Dependabot semver delta could not be verified as patch/minor" };
           }
 
+          if (!appId || !appPem) {
+            console.log("PIPELINE_APP_ID / PIPELINE_APP_PRIVATE_KEY not configured; skipping auto-merge.");
+            process.exit(0);
+          }
+
           const wfRes = await ghRest(`/repos/${repo}/actions/workflows?per_page=100`);
-          const workflows = wfRes.ok ? (wfRes.data?.workflows || []) : [];
+          if (!wfRes.ok) {
+            throw new Error(`Failed to list workflows for ${repo} (HTTP ${wfRes.status})`);
+          }
+          const workflows = wfRes.data?.workflows || [];
           const ciWorkflow = workflows.find(
             (w) => w.state === "active" && (/\/ci\.ya?ml$/i.test(w.path || "") || /^ci$/i.test(w.name || "")),
           );
           const crCfgRes = await ghRest(`/repos/${repo}/contents/.coderabbit.yaml?ref=main`);
+          if (!crCfgRes.ok && crCfgRes.status !== 404) {
+            throw new Error(`Failed to check .coderabbit.yaml for ${repo} (HTTP ${crCfgRes.status})`);
+          }
           const hasCodeRabbitConfig = crCfgRes.ok;
 
           let hasUiSurface = null;
@@ -227,15 +254,19 @@ jobs:
                 hasUiSurface = true;
                 return true;
               }
+              if (r.status !== 404) {
+                throw new Error(`Failed to inspect ${dir} on ${repo} (HTTP ${r.status})`);
+              }
             }
             hasUiSurface = false;
             return false;
           }
 
           const OPEN_PRS_QUERY = `
-            query($owner: String!, $name: String!) {
+            query($owner: String!, $name: String!, $prAfter: String) {
               repository(owner: $owner, name: $name) {
-                pullRequests(states: [OPEN], first: 20, orderBy: { field: UPDATED_AT, direction: DESC }) {
+                pullRequests(states: [OPEN], first: 30, after: $prAfter, orderBy: { field: UPDATED_AT, direction: DESC }) {
+                  pageInfo { hasNextPage endCursor }
                   nodes {
                     id
                     number
@@ -248,15 +279,17 @@ jobs:
                     headRefOid
                     headRepository { nameWithOwner }
                     author { login }
-                    labels(first: 20) { nodes { name } }
+                    labels(first: 50) { pageInfo { hasNextPage } nodes { name } }
                     reviewThreads(first: 100) {
                       pageInfo { hasNextPage endCursor }
                       nodes { isResolved }
                     }
-                    reviews(last: 20) {
-                      nodes { state submittedAt body author { login } }
+                    reviews(last: 50) {
+                      pageInfo { hasPreviousPage }
+                      nodes { state submittedAt body commit { oid } author { login } }
                     }
-                    comments(last: 30) {
+                    comments(last: 50) {
+                      pageInfo { hasPreviousPage }
                       nodes { createdAt body author { login } }
                     }
                     commits(last: 1) {
@@ -264,7 +297,8 @@ jobs:
                         commit {
                           oid
                           statusCheckRollup {
-                            contexts(first: 50) {
+                            contexts(first: 100) {
+                              pageInfo { hasNextPage }
                               nodes {
                                 __typename
                                 ... on CheckRun { databaseId name status conclusion startedAt detailsUrl checkSuite { app { slug } workflowRun { workflow { name } } } }
@@ -295,8 +329,16 @@ jobs:
           `;
 
           async function fetchOpenPrs() {
-            const data = await ghGraphql(OPEN_PRS_QUERY, { owner, name });
-            const prs = data?.repository?.pullRequests?.nodes || [];
+            const prs = [];
+            let prAfter = null;
+            for (let page = 0; page < 10; page++) {
+              const data = await ghGraphql(OPEN_PRS_QUERY, { owner, name, prAfter });
+              const conn = data?.repository?.pullRequests;
+              if (!conn) break;
+              prs.push(...(conn.nodes || []));
+              if (!conn.pageInfo?.hasNextPage || !conn.pageInfo.endCursor) break;
+              prAfter = conn.pageInfo.endCursor;
+            }
             for (const pr of prs) {
               let pageInfo = pr.reviewThreads?.pageInfo;
               while (pageInfo?.hasNextPage && pageInfo.endCursor) {
@@ -323,6 +365,9 @@ jobs:
             }
             if (pr.baseRefName !== "main") return { allow: false, reason: `base=${pr.baseRefName} != main` };
             if (/^\s*\[?wip\]?[:\s]/i.test(pr.title || "")) return { allow: false, reason: "WIP title" };
+            if (pr.labels?.pageInfo?.hasNextPage) {
+              return { allow: false, reason: "labels pagination truncated (>50 labels)" };
+            }
             const labels = new Set((pr.labels?.nodes || []).map((l) => (l?.name || "").toLowerCase()));
             for (const h of HOLD_LABELS) {
               if (labels.has(h)) return { allow: false, reason: `label:${h}` };
@@ -333,6 +378,9 @@ jobs:
             const lastCommit = pr.commits?.nodes?.[0]?.commit;
             if (!headSha || (lastCommit?.oid && lastCommit.oid !== headSha)) {
               return { allow: false, reason: "head commit rollup out of sync" };
+            }
+            if (lastCommit?.statusCheckRollup?.contexts?.pageInfo?.hasNextPage) {
+              return { allow: false, reason: "check rollup truncated (>100 contexts)" };
             }
 
             const contexts = deduplicateContexts(lastCommit?.statusCheckRollup?.contexts?.nodes);
@@ -354,7 +402,10 @@ jobs:
 
             if (ciWorkflow) {
               const runsRes = await ghRest(`/repos/${repo}/actions/workflows/${ciWorkflow.id}/runs?head_sha=${headSha}&per_page=10`);
-              const runs = runsRes.ok ? (runsRes.data?.workflow_runs || []) : [];
+              if (!runsRes.ok) {
+                return { allow: false, reason: `CI workflow runs lookup failed (HTTP ${runsRes.status})` };
+              }
+              const runs = runsRes.data?.workflow_runs || [];
               if (runs.length === 0) {
                 return { allow: false, reason: `CI workflow has not run on ${headSha.slice(0, 7)} yet` };
               }
@@ -362,6 +413,10 @@ jobs:
               if (latestCi.status !== "completed" || latestCi.conclusion !== "success") {
                 return { allow: false, reason: `latest CI run is ${latestCi.status}/${latestCi.conclusion}` };
               }
+            }
+
+            if (pr.reviews?.pageInfo?.hasPreviousPage || pr.comments?.pageInfo?.hasPreviousPage) {
+              return { allow: false, reason: "review/comment history >50 items requires manual review" };
             }
 
             const unresolvedCount = (pr.reviewThreads?.nodes || []).filter((t) => t && t.isResolved === false).length;
@@ -398,7 +453,9 @@ jobs:
 
             if (hasCodeRabbitConfig && !labels.has("emergency")) {
               const crCheck = contexts.find((c) => /coderabbit/i.test(c.name || c.context || ""));
-              const crReviewed = (pr.reviews?.nodes || []).some((r) => CODERABBIT_RE.test(r?.author?.login || ""));
+              const crReviewed = (pr.reviews?.nodes || []).some(
+                (r) => CODERABBIT_RE.test(r?.author?.login || "") && (!r?.commit?.oid || r.commit.oid === headSha),
+              );
               if (!crCheck && !crReviewed) {
                 return { allow: false, reason: "waiting for CodeRabbit review to start/complete" };
               }
@@ -430,6 +487,16 @@ jobs:
                 });
                 if (mergeRes.status === 405) {
                   await sleep(5000);
+                  const freshPr = await ghRest(`/repos/${repo}/pulls/${pr.number}`);
+                  if (!freshPr.ok) {
+                    console.error(`Re-fetch PR #${pr.number} before 405 retry failed (HTTP ${freshPr.status})`);
+                    continue;
+                  }
+                  const freshLabels = new Set((freshPr.data?.labels || []).map((l) => (l?.name || "").toLowerCase()));
+                  if ([...HOLD_LABELS].some((h) => freshLabels.has(h)) || freshPr.data?.draft) {
+                    console.log(`PR #${pr.number} acquired hold/draft before 405 retry; skipping.`);
+                    continue;
+                  }
                   mergeRes = await ghRest(`/repos/${repo}/pulls/${pr.number}/merge`, {
                     token: mergeToken,
                     method: "PUT",
@@ -442,10 +509,13 @@ jobs:
                 }
                 console.log(`Merged PR #${pr.number} (${verdict.lane}) -> ${mergeRes.data?.sha || "ok"}`);
                 const encodedRef = pr.headRefName.split("/").map(encodeURIComponent).join("/");
-                await ghRest(`/repos/${repo}/git/refs/heads/${encodedRef}`, {
+                const delRes = await ghRest(`/repos/${repo}/git/refs/heads/${encodedRef}`, {
                   token: mergeToken,
                   method: "DELETE",
                 });
+                if (!delRes.ok && delRes.status !== 204 && delRes.status !== 404 && delRes.status !== 422) {
+                  console.warn(`Branch cleanup for ${pr.headRefName} returned HTTP ${delRes.status}`);
+                }
               } finally {
                 await revoke();
               }
