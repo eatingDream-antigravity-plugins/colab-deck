@@ -65,6 +65,7 @@ export interface BridgeStyleTarget {
     colorScheme?: string;
     backgroundColor?: string;
     height?: string;
+    minHeight?: string;
     setProperty(name: string, value: string): void;
   } | null;
 }
@@ -97,6 +98,8 @@ export interface BridgeStyleElement {
 export interface BridgeBodyTarget {
   style?: {
     backgroundColor?: string;
+    height?: string;
+    minHeight?: string;
   } | null;
   appendChild?(node: unknown): unknown;
   removeChild?(node: unknown): unknown;
@@ -1238,11 +1241,30 @@ export function App(
       raf(() => {
         queued = false;
         if (!root.style) return;
-        const prev = root.style.height ?? "";
+        const bodyStyle = doc.body?.style ?? null;
+        const prevRootHeight = root.style.height ?? "";
+        const prevRootMinHeight = root.style.minHeight ?? "";
+        const prevBodyHeight = bodyStyle ? (bodyStyle.height ?? "") : "";
+        const prevBodyMinHeight = bodyStyle ? (bodyStyle.minHeight ?? "") : "";
         root.style.height = "max-content";
-        const h = Math.ceil(root.getBoundingClientRect().height);
-        const w = Math.ceil(win?.innerWidth || 0);
-        root.style.height = prev;
+        root.style.minHeight = "0";
+        if (bodyStyle) {
+          bodyStyle.height = "max-content";
+          bodyStyle.minHeight = "0";
+        }
+        let h = 0;
+        let w = 0;
+        try {
+          h = Math.ceil(root.getBoundingClientRect().height);
+          w = Math.ceil(win?.innerWidth || 0);
+        } finally {
+          root.style.height = prevRootHeight;
+          root.style.minHeight = prevRootMinHeight;
+          if (bodyStyle) {
+            bodyStyle.height = prevBodyHeight;
+            bodyStyle.minHeight = prevBodyMinHeight;
+          }
+        }
         if (w !== lastW || h !== lastH) {
           lastW = w;
           lastH = h;
