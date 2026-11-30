@@ -1,6 +1,6 @@
 import { App, type ThemePreference, type ToolCallResult } from "./kit/bridge.ts";
 import { tr, fmtDur, fmtCu, fmtErr, projectChart, type BalancePoint, type Locale, type LocalizedText } from "./i18n.ts";
-import { adaptPollDelay, canSchedulePoll, readCachedSnap, selectBootHydration, updateEwmaRtt, writeCachedSnap, type StorageLike } from "./sync.ts";
+import { adaptPollDelay, canSchedulePoll, createSingleFlightPoller, readCachedSnap, selectBootHydration, updateEwmaRtt, writeCachedSnap, type StorageLike } from "./sync.ts";
 import { nextRadioOption, syncRadioGroup } from "./a11y.ts";
 
 interface Account {
@@ -706,8 +706,8 @@ async function rpc(tool: string, args: Record<string, unknown>) {
   return d;
 }
 const errCode = (e: RpcError, fb: string): string => e.code || (/^Timeout:/i.test(e.message || "") ? "bridge_timeout" : fb);
-async function poll(force = false): Promise<void> {
-  if ((!force && busy) || !emb() || (!force && DC.hidden)) return;
+const pollFlight = createSingleFlightPoller(async (force) => {
+  if (pollT !== null) { CT(pollT); pollT = null; }
   const seq = ++pollSeq; busy = true; $("sw").classList.add("on"); const t0 = nowMs(), epk = epoch;
   try {
     const p = await rpc(CM("app_poll"), { since_rev: (force || snapFromCache || !!snap?.partial) ? null : (snap?.rev ?? null), force });
@@ -720,8 +720,12 @@ async function poll(force = false): Promise<void> {
     if (seq !== pollSeq) return;
     const err = e as RpcError; failCount += 1; if (failCount >= 3) { down = true; dimErr = null; } else if (force) showErr(errCode(err, CLE), err.message || ST(err), err.loc, 1);
   } finally {
-    if (seq === pollSeq) { busy = false; $("sw").classList.remove("on"); schedulePoll(); }
+    if (seq === pollSeq) { busy = false; $("sw").classList.remove("on"); }
   }
+}, schedulePoll);
+function poll(force = false): Promise<void> {
+  if (!emb() || (!force && DC.hidden)) return Promise.resolve();
+  return pollFlight.trigger(force);
 }
 async function act(tool: string, args: Record<string, unknown>, msgOk?: string) {
   const epk = epoch;
@@ -773,7 +777,7 @@ ON(DC, "click", async (ev) => {
     case "tk": if (await A1(TA, "set_hf_token", { token: dv.tokIn.value.trim() }, t("dn"))) dv.tokIn.value = ""; return;
     case "dp": { const { __accelerator: acc = "G4", __session: sess, __sof: sof, ...inputs } = formObj(dv.fD); void A1(TP, "deploy", P({ plugin_id: selPlg, session: sess || null, accelerator: acc, stop_on_failure: !sess && !!sof, inputs }), t("wk")); return; }
     case "ip": { const s = dv.srcIn.value.trim(); if (!s) return; const g = s.includes("://") || s.includes("@") || s.endsWith(".git"); if (await A1(TP, g ? "install_git" : "install_dir", g ? { url: s } : { path: s }, t("is"))) dv.srcIn.value = ""; return; }
-    case "bm": epoch += 1; if (await A1(TK, "update", { patch: { backend_mode: v } }, t(OK))) { sv.form._d = setv.form._d = 0; if (!busy) void poll(true); } return;
+    case "bm": epoch += 1; if (await A1(TK, "update", { patch: { backend_mode: v } }, t(OK))) { sv.form._d = setv.form._d = 0; void poll(true); } return;
     case "sw": { const d = await A1(TA, "preview_switch", { account_id: id }); if (d && snap) { swPrev = { id, data: d }; setv.r(snap); } return; }
     case "swx": swPrev = null; if (snap) setv.r(snap); return;
     case "swc": if (!swPrev) return; { const tid = swPrev.id; swPrev = null; void A1(TA, "switch", { account_id: tid, confirm: true }, t("dn")); return; }

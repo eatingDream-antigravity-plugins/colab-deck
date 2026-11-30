@@ -8,6 +8,7 @@ import { App, applyHostContext, LATEST_PROTOCOL_VERSION } from "../kit/bridge.ts
 import {
   adaptPollDelay,
   canSchedulePoll,
+  createSingleFlightPoller,
   readCachedSnap,
   selectBootHydration,
   SNAP_CACHE_KEY,
@@ -321,4 +322,63 @@ test("theme radiogroup implements WAI-ARIA arrow navigation, roving tabindex, an
   const mobileBlock = stylesCss.split("@media (max-width:520px)")[1] || "";
   const touchRule = mobileBlock.match(/[^{}]*\{[^}]*min-height:34px[^}]*\}/)?.[0] || "";
   assert.ok(touchRule.includes(".ch") && touchRule.includes(".tb"), "mobile touch-target min-height:34px must include .ch and .tb");
+});
+
+test("single-flight poller enforces maxInFlight === 1 and coalesces overlapping forced polls", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let settledCount = 0;
+  const calls: boolean[] = [];
+  const gates: Array<() => void> = [];
+
+  const poller = createSingleFlightPoller(
+    async (force) => {
+      calls.push(force);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise<void>((resolve) => {
+        gates.push(resolve);
+      });
+      inFlight -= 1;
+    },
+    () => {
+      settledCount += 1;
+    }
+  );
+
+  // Start background poll(false); concurrent non-force is dropped, multiple forced calls coalesce to 1 queued force.
+  const p1 = poller.trigger(false);
+  assert.equal(poller.isBusy(), true);
+  assert.equal(poller.hasQueuedForce(), false);
+
+  await poller.trigger(false);
+  assert.equal(calls.length, 1);
+  assert.equal(poller.hasQueuedForce(), false);
+
+  await poller.trigger(true);
+  await poller.trigger(true);
+  assert.equal(calls.length, 1, "forced poll must not overlap in-flight poll");
+  assert.equal(poller.hasQueuedForce(), true);
+  assert.equal(maxInFlight, 1);
+
+  // Release first poll -> queued force poll runs automatically without calling onSettled prematurely.
+  gates.shift()!();
+  await p1;
+  assert.equal(settledCount, 0);
+  assert.deepEqual(calls, [false, true]);
+  assert.equal(maxInFlight, 1);
+  assert.equal(poller.isBusy(), true);
+  assert.equal(poller.hasQueuedForce(), false);
+
+  // Release queued forced poll -> onSettled fires once.
+  gates.shift()!();
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  assert.equal(poller.isBusy(), false);
+  assert.equal(settledCount, 1);
+  assert.equal(maxInFlight, 1);
+
+  // Verify app.ts wires single-flight poller and never drops backend-mode forced polls when busy.
+  const appSrc = fs.readFileSync(path.join(panelDir, "app.ts"), "utf8");
+  assert.ok(appSrc.includes("createSingleFlightPoller("), "app.ts must serialize polls via createSingleFlightPoller");
+  assert.ok(!appSrc.includes("if (!busy) void poll(true)"), "backend_mode switch must queue poll(true) rather than dropping it when busy");
 });
