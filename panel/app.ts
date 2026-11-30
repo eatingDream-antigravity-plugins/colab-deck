@@ -1,6 +1,7 @@
 import { App, type ThemePreference, type ToolCallResult } from "./kit/bridge.ts";
 import { tr, fmtDur, fmtCu, fmtErr, projectChart, type BalancePoint, type Locale, type LocalizedText } from "./i18n.ts";
 import { adaptPollDelay, canSchedulePoll, readCachedSnap, selectBootHydration, updateEwmaRtt, writeCachedSnap, type StorageLike } from "./sync.ts";
+import { nextRadioOption, syncRadioGroup } from "./a11y.ts";
 
 interface Account {
   id: string;
@@ -277,7 +278,7 @@ const TABS: readonly TabId[] = ["overview", "sessions", "tunnels", "deploy", "se
 const NS = "http://www.w3.org/2000/svg", CK = "checkbox", NM = "number", PW = "password", DC = document, ST = String, CT = clearTimeout;
 const CM = (x: string): string => `colab_${x}`, TS = CM("session_action"), TT = CM("tunnel_action"), TP = CM("app_plugins"), TA = CM("app_accounts"), TK = CM("app_settings"), TW = CM("app_watchdog"), LL = "llama-cpp";
 const RNG: readonly (readonly [number, string])[] = [[3600, "c1"], [21600, "c2"], [86400, "c3"], [604800, "c4"], [0, "c5"]], BNT = "bridge_no_tools", CLE = "cli_error";
-const AP = "aria-pressed", AS = "aria-selected", OK = "ok", WN = "wn", ER = "er", IN0 = "in", AC = "ac", T3 = "t3", ZH: Locale = "zh-CN", MT = "mt", PL0 = "pl", LS = "ls", TT0 = "tt", MU = "mu", MN0 = "mn", BS0 = "b s";
+const AP = "aria-pressed", AS = "aria-selected", ACK = "aria-checked", OK = "ok", WN = "wn", ER = "er", IN0 = "in", AC = "ac", T3 = "t3", ZH: Locale = "zh-CN", MT = "mt", PL0 = "pl", LS = "ls", TT0 = "tt", MU = "mu", MN0 = "mn", BS0 = "b s";
 const $ = (i: string): HTMLElement => DC.getElementById(i)!, Q = <E extends Element = Element>(s: string, r: ParentNode = DC): E | null => r.querySelector<E>(s), QA = <E extends Element = Element>(s: string, r: ParentNode = DC): NodeListOf<E> => r.querySelectorAll<E>(s), ON = <K extends keyof DocumentEventMap>(e: Document, k: K, f: (ev: DocumentEventMap[K]) => void): void => e.addEventListener(k, f);
 const OA = Object.assign, OE = Object.entries, M = Math, MR = M.round, MX = M.max, MN = M.min, NF = Number.isFinite, NI = Number.isInteger;
 const isOff = (s: string | undefined): boolean => s === "stopped" || s === "failed";
@@ -600,8 +601,21 @@ const setv = (() => {
   const aId = IN(null, "ai"), aLb = IN(null, "al"), aEm = IN({ c: "ae", placeholder: "user@example.com" });
   const flds = mkFlds([...GF, ["mc", KMC, NM, { min: 1, max: 8 }], ["p2", KPA, NM, { min: 10, max: 600, step: 5 }], ["p3", KPI, NM, { min: 30, max: 3600, step: 30 }]]), form = mkFrm(flds);
   const sP = SP("mt mn el"), sCp = BS("", "cp", "cu"), lAdc = SP(), [d1, d2, d3] = S3(3, PL0), d4 = SP("mt mn el");
-  const thBtns = THS.map((v, i) => B("", "th", `th${i}`, { "data-v": v, [AP]: ST(themePref === v) }));
-  const thRow = RW(R(SP("kl"), "th"), DV("seg", ...thBtns));
+  const thLbl = R(E("span", { c: "kl", id: "th-lb" }), "th");
+  const thBtns = THS.map((v, i) => B("", "th", `th${i}`, { type: "button", role: "radio", "data-v": v }));
+  const thGrp = DV({ c: "seg", role: "radiogroup", "aria-labelledby": "th-lb" }, ...thBtns);
+  const syncTh = (): void => syncRadioGroup(thBtns, (b) => b.dataset.v === themePref);
+  syncTh();
+  thGrp.addEventListener("keydown", (ev) => {
+    const tgt = (ev.target as Element | null)?.closest?.('[role="radio"]') ?? ev.target;
+    const next = nextRadioOption(thBtns, { key: ev.key, altKey: ev.altKey, ctrlKey: ev.ctrlKey, metaKey: ev.metaKey, target: tgt }, (b) => b.getAttribute(ACK) === "true");
+    if (!next) return;
+    ev.preventDefault();
+    syncRadioGroup(thBtns, (b) => b === next);
+    next.focus();
+    next.click();
+  });
+  const thRow = RW(thLbl, thGrp);
   $("v-settings").append(
     DV("g2",
       CD(RW(R(SP(TT0), "bm"), bmP), DV("rl ag", bD, bR)),
@@ -612,10 +626,10 @@ const setv = (() => {
   );
   const jn = <T>(a: readonly T[] | undefined, f: (x: T) => string): string => (a || []).map(f).join(", ") || "0";
   return {
-    form, aId, aLb, aEm,
+    form, aId, aLb, aEm, syncTh,
     r(s: Snap): void {
       const { settings, accounts: accs = [], backend_mode: bm, settings_path: spath = "" } = s, def = settings?.defaults || {}, g = def.guard || {}, env = s.env || {}, mock = bm === "mock";
-      thBtns.forEach((b) => A(b, AP, ST(b.dataset.v === themePref)));
+      syncTh();
       PK(bmP, mock ? "dm" : "rl", mock ? WN : OK); bD.className = `b${mock ? " c" : ""}`; bR.className = `b${!mock ? " c" : ""}`;
       sync(aL, accs, (a) => a.id, () => { const l = SP(TT0), m = SP(PL0), em = SP(MT), ac = PL(OK, ""), sw = BS("", "sw"), rm = BS("d", "rm", null, { t: "×" }); return [IT(RW(RL(l, m, em, ac), RL(sw, rm))), l, m, em, ac, sw, rm] as const; }, (r, a) => {
         const { id, auth_mode: am, email } = a, act = id === actA()?.id, rmA = armed === `rm:${id}`;
@@ -743,7 +757,7 @@ ON(DC, "click", async (ev) => {
     case "au": return (auto = !auto, schedulePoll());
     case "rf": return void poll(true);
     case "lg": pickedLang = true; lang = v === "en" ? "en" : ZH; renderAll(); if (hst()) void A1(TK, "update", { patch: { locale: lang } }); return;
-    case "th": themeLocked = true; themePref = parseTh(v); bridge.setThemePreference?.(themePref); renderAll(); if (hst()) void A1(TK, "update", { patch: { theme: themePref } }); return;
+    case "th": themeLocked = true; themePref = parseTh(v); bridge.setThemePreference?.(themePref); setv.syncTh(); renderAll(); if (hst()) void A1(TK, "update", { patch: { theme: themePref } }); return;
     case "crg": chartIdx = +v; if (snap) ov(snap); return;
     case "gt": tab = (v as TabId) || TABS[0]; return renderAll();
     case "ng0": newSessOpen = true; tab = "sessions"; return renderAll();

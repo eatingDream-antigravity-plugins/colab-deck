@@ -682,6 +682,84 @@ function normalizeThemePreference(pref: unknown): ThemePreference {
   return pref === "light" || pref === "dark" ? pref : "system";
 }
 
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function isObjectKeysSuperseded(
+  source: Record<string, unknown>,
+  laterSources: Array<Record<string, unknown> | undefined>
+): boolean {
+  const keys = Object.keys(source).filter((k) => source[k] !== undefined);
+  if (keys.length === 0) return false;
+  return keys.every((k) =>
+    laterSources.some(
+      (later) =>
+        later !== undefined &&
+        Object.prototype.hasOwnProperty.call(later, k) &&
+        later[k] !== undefined
+    )
+  );
+}
+
+function isHostContextDeltaSuperseded(
+  delta: Partial<HostContext>,
+  laterDeltas: Array<Partial<HostContext>>
+): boolean {
+  if (laterDeltas.length === 0 || !isRecordObject(delta)) return false;
+  const keys = Object.keys(delta).filter((k) => (delta as Record<string, unknown>)[k] !== undefined);
+  if (keys.length === 0) return false;
+  return keys.every((k) => {
+    if (k !== "styles") {
+      return laterDeltas.some(
+        (later) =>
+          isRecordObject(later) &&
+          Object.prototype.hasOwnProperty.call(later, k) &&
+          (later as Record<string, unknown>)[k] !== undefined
+      );
+    }
+    const styles = delta.styles;
+    if (!isRecordObject(styles)) {
+      return laterDeltas.some((later) => isRecordObject(later) && later.styles !== undefined);
+    }
+    const styleKeys = Object.keys(styles).filter((sk) => styles[sk] !== undefined);
+    if (styleKeys.length === 0) {
+      return laterDeltas.some((later) => isRecordObject(later) && later.styles !== undefined);
+    }
+    return styleKeys.every((sk) => {
+      if (sk === "variables" && isRecordObject(styles.variables)) {
+        const varKeys = Object.keys(styles.variables).filter((vk) => styles.variables![vk] !== undefined);
+        if (varKeys.length > 0) {
+          return isObjectKeysSuperseded(
+            styles.variables,
+            laterDeltas.map((d) =>
+              isRecordObject(d) && isRecordObject(d.styles) && isRecordObject(d.styles.variables)
+                ? d.styles.variables
+                : undefined
+            )
+          );
+        }
+      }
+      if (sk === "css" && isRecordObject(styles.css)) {
+        const cssKeys = Object.keys(styles.css).filter((ck) => styles.css![ck] !== undefined);
+        if (cssKeys.length > 0) {
+          return isObjectKeysSuperseded(
+            styles.css,
+            laterDeltas.map((d) =>
+              isRecordObject(d) && isRecordObject(d.styles) && isRecordObject(d.styles.css)
+                ? d.styles.css
+                : undefined
+            )
+          );
+        }
+      }
+      return laterDeltas.some(
+        (later) => isRecordObject(later) && isRecordObject(later.styles) && later.styles[sk] !== undefined
+      );
+    });
+  });
+}
+
 /**
  * Creates a SEP-1865 MCP Apps PostMessage bridge client.
  *
@@ -728,7 +806,10 @@ export function App(
   let nextId = 1;
   let initOk = false;
   let connEpoch = 0;
-  let themeOrLocaleSeq = 0;
+  let hostCtxSeq = 0;
+  let pendingHostCtxEvents: Array<{ seq: number; epoch: number; delta: Partial<HostContext> }> = [];
+  let hostCtxChain: Promise<void> | null = null;
+  let hostCtxRunning = false;
   let connPromise: Promise<void> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retryCancel: (() => void) | null = null;
@@ -909,33 +990,68 @@ export function App(
         const key = method.slice(UI_NOTIF_PREFIX.length);
         if (key === "host-context-changed") {
           const myEpoch = connEpoch;
-          const delta = params as Partial<HostContext>;
+          const delta = (params && typeof params === "object" ? params : {}) as Partial<HostContext>;
           hostCtx = mergeHostContext(hostCtx, delta);
           const mergedCtx = hostCtx;
           const changedHostTheme = syncHostContext(mergedCtx, delta);
-          if (
-            changedHostTheme ||
-            hasThemeSignal(delta) ||
-            delta?.locale !== undefined ||
-            delta?.language !== undefined
-          ) {
-            themeOrLocaleSeq += 1;
-          }
-          const myThemeOrLocaleSeq = themeOrLocaleSeq;
-          if (changedHostTheme && typeof self.onhostthemechanged === "function") {
+          const mySeq = ++hostCtxSeq;
+          pendingHostCtxEvents.push({ seq: mySeq, epoch: myEpoch, delta });
+          let taskDone = false;
+          const runTask = async (): Promise<void> => {
             try {
-              await self.onhostthemechanged(changedHostTheme);
-            } catch {
-              // Isolate user callback errors to prevent unhandledrejection.
+              if (myEpoch !== connEpoch) return;
+              if (changedHostTheme && typeof self.onhostthemechanged === "function") {
+                try {
+                  const res = self.onhostthemechanged(changedHostTheme);
+                  if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+                    await res;
+                  }
+                } catch {
+                  // Isolate user callback errors to prevent unhandledrejection.
+                }
+              }
+              if (myEpoch !== connEpoch) return;
+              const laterDeltas = pendingHostCtxEvents
+                .filter((ev) => ev.epoch === myEpoch && ev.seq > mySeq)
+                .map((ev) => ev.delta);
+              if (isHostContextDeltaSuperseded(delta, laterDeltas)) return;
+              if (typeof self.onhostcontextchanged === "function") {
+                try {
+                  const res = self.onhostcontextchanged(params as Partial<HostContext>, mergedCtx);
+                  if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+                    await res;
+                  }
+                } catch {
+                  // Isolate user callback errors to prevent unhandledrejection.
+                }
+              }
+            } finally {
+              taskDone = true;
+              pendingHostCtxEvents = pendingHostCtxEvents.filter(
+                (ev) => ev.epoch === connEpoch && ev.seq > mySeq
+              );
             }
-          }
-          if (myThemeOrLocaleSeq !== themeOrLocaleSeq || myEpoch !== connEpoch) return;
-          if (typeof self.onhostcontextchanged === "function") {
-            try {
-              await self.onhostcontextchanged(params as Partial<HostContext>, mergedCtx);
-            } catch {
-              // Isolate user callback errors to prevent unhandledrejection.
+          };
+          if (!hostCtxChain && !hostCtxRunning) {
+            hostCtxRunning = true;
+            const p = runTask();
+            if (taskDone) {
+              hostCtxRunning = false;
+            } else {
+              const tracked = p.finally(() => {
+                hostCtxRunning = false;
+                if (hostCtxChain === tracked) hostCtxChain = null;
+              });
+              hostCtxChain = tracked;
             }
+            await p;
+          } else {
+            const base = hostCtxChain ?? Promise.resolve();
+            const tracked = base.then(runTask, runTask).finally(() => {
+              if (hostCtxChain === tracked) hostCtxChain = null;
+            });
+            hostCtxChain = tracked;
+            await tracked;
           }
         } else {
           const handlerMap: Record<
@@ -1043,6 +1159,9 @@ export function App(
     hostCaps = null;
     hostCtx = null;
     resolvedHostTheme = null;
+    pendingHostCtxEvents = [];
+    hostCtxChain = null;
+    hostCtxRunning = false;
     activeOrigin = configuredOrigin;
     detachListener();
     resizeObserver?.disconnect();

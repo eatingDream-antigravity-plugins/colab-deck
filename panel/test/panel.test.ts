@@ -15,6 +15,7 @@ import {
   writeCachedSnap,
   type StorageLike,
 } from "../sync.ts";
+import { nextRadioOption, syncRadioGroup, type RadioButtonLike } from "../a11y.ts";
 import {
   assertPanelInvariants,
   assertI18nParity,
@@ -259,4 +260,65 @@ test("2-column .g2 grid stretches paired cards to identical row height without a
   assert.ok(gridRule.includes("grid-template-columns:repeat(2,minmax(0,1fr))"));
   assert.equal(gridRule.includes("align-items:start"), false, ".g2 must not set align-items:start");
   assert.ok(stylesCss.includes(".g2>.cd{height:100%;display:flex;flex-direction:column;justify-content:space-between}"));
+});
+
+test("theme radiogroup implements WAI-ARIA arrow navigation, roving tabindex, and mobile touch targets", () => {
+  const mkBtn = (value: string): RadioButtonLike & { value: string; attrs: Map<string, string>; focused: number; clicked: number } => {
+    const attrs = new Map<string, string>();
+    const btn = {
+      value,
+      attrs,
+      focused: 0,
+      clicked: 0,
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      setAttribute: (name: string, val: string) => { attrs.set(name, val); },
+      focus: () => { btn.focused += 1; },
+      click: () => { btn.clicked += 1; },
+    };
+    return btn;
+  };
+  const radios = [mkBtn("system"), mkBtn("light"), mkBtn("dark")];
+  let selected = "system";
+  const sync = (): void => syncRadioGroup(radios, (r) => r.value === selected);
+  sync();
+  assert.deepEqual(radios.map((r) => r.getAttribute("aria-checked")), ["true", "false", "false"]);
+  assert.deepEqual(radios.map((r) => r.getAttribute("tabindex")), ["0", "-1", "-1"]);
+
+  const press = (key: string, target: unknown, mods: { altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean } = {}): string => {
+    const next = nextRadioOption(radios, { key, target, ...mods });
+    if (next) {
+      selected = next.value;
+      sync();
+      next.focus();
+      next.click();
+    }
+    return selected;
+  };
+
+  assert.equal(press("ArrowRight", radios[0]), "light");
+  assert.deepEqual(radios.map((r) => r.getAttribute("tabindex")), ["-1", "0", "-1"]);
+  assert.equal(radios[1].focused, 1);
+  assert.equal(radios[1].clicked, 1);
+
+  assert.equal(press("ArrowDown", radios[1]), "dark");
+  assert.equal(press("ArrowRight", radios[2]), "system");
+  assert.equal(press("ArrowLeft", radios[0]), "dark");
+  assert.equal(press("ArrowUp", radios[2]), "light");
+  assert.equal(press("Home", radios[1]), "system");
+  assert.equal(press("End", radios[0]), "dark");
+
+  // Modifier keys and unrelated keys must not hijack navigation
+  assert.equal(press("ArrowLeft", radios[2], { altKey: true }), "dark");
+  assert.equal(press("Tab", radios[2]), "dark");
+
+  const appSrc = fs.readFileSync(path.join(panelDir, "app.ts"), "utf8");
+  assert.ok(appSrc.includes('role: "radiogroup"'), "theme wrapper must expose role=radiogroup");
+  assert.ok(appSrc.includes('role: "radio"'), "theme buttons must expose role=radio");
+  assert.ok(appSrc.includes("nextRadioOption") && appSrc.includes("syncRadioGroup"), "theme radiogroup must wire roving tabindex & arrow navigation");
+
+  const stylesCss = fs.readFileSync(path.join(panelDir, "styles.css"), "utf8");
+  assert.ok(stylesCss.includes("[aria-checked=true]"), "styles.css must style [aria-checked=true] active radio");
+  const mobileBlock = stylesCss.split("@media (max-width:520px)")[1] || "";
+  const touchRule = mobileBlock.match(/[^{}]*\{[^}]*min-height:34px[^}]*\}/)?.[0] || "";
+  assert.ok(touchRule.includes(".ch") && touchRule.includes(".tb"), "mobile touch-target min-height:34px must include .ch and .tb");
 });
