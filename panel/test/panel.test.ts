@@ -147,43 +147,44 @@ test("packed panel.html passes Panel Kit Lucid Indigo invariants and security/UX
 
   // App state-machine & bug-fix invariants
   const appSrc = fs.readFileSync(path.join(panelDir, "app.ts"), "utf8");
-  assert.ok(appSrc.includes('./kit/bridge.ts"'), "app.ts must import SSOT ./kit/bridge.ts");
+  const viewSrc = fs.readFileSync(path.join(panelDir, "colab-view.ts"), "utf8");
+  assert.ok(appSrc.includes('./kit/bridge.ts"') && appSrc.includes("mountColabView("), "app.ts must import SSOT ./kit/bridge.ts and mountColabView");
   assert.ok(!appSrc.includes('from "./bridge.js"') && !appSrc.includes('from "./bridge.ts"'), "app.ts must not import duplicate ./bridge");
-  assert.ok(!/\b(?:innerHTML|outerHTML)\b/.test(appSrc), "app.ts must not use innerHTML/outerHTML");
-  assert.ok(appSrc.includes('D($("app"), "ps"'), "app.ts must wire real data-ps paused state");
-  assert.ok(appSrc.includes("failCount >= 3"), "app.ts must trigger disconnected banner after 3 failures");
-  assert.ok(!/name\s*:\s*["']colab_path["']/.test(appSrc), "panel must not expose writable colab_path input");
-  assert.ok(appSrc.includes("d.rev < snap.rev"), "panel must reject out-of-order stale snapshots");
-  assert.ok(appSrc.includes("epk < snapEp"), "panel must track request epoch across mode switches");
-  assert.ok(appSrc.includes("!snap || snap.syncing"), "cold-start connect must poll immediately while syncing");
-  assert.ok(appSrc.includes("dimErr !== key"), "banner dismiss must only suppress matching error key");
-  assert.ok(appSrc.includes("expected_backend_mode"), "panel must send expected_backend_mode on billing actions");
-  assert.ok(appSrc.includes("created && ep"), "failed-deploy stop CTA must pin created + endpoint");
-  assert.ok(appSrc.includes("s.env || {}"), "panel must handle env: null on cold start without throwing");
-  assert.ok(appSrc.includes("endpoint: ds.ep"), "panel must pin endpoint on session actions");
-  assert.ok(appSrc.includes("cancel_failed"), "panel must keep cancel available on ready/cancel_failed runs");
-  assert.ok(appSrc.includes("preview_switch"), "panel must preview account switch impact before switching");
-  assert.ok(appSrc.includes("stop_on_failure"), "panel must expose deploy stop_on_failure");
-  assert.ok(appSrc.includes("external_name"), "panel must render external_name/uptime");
-  assert.ok(appSrc.includes("poll_active_secs") && appSrc.includes("poll_idle_secs"), "settings must expose poll intervals");
-  assert.ok(appSrc.includes("settings_path") && appSrc.includes("settings_error"), "settings hot-reload path/error wired");
-  assert.ok(appSrc.includes("/v1/models"), "OpenAI endpoint curl must target /v1/models");
-  assert.ok(appSrc.includes("`curl -sS '${cUrl.replace(/'/g, \"'\\\\''\")}'`"), "Copy curl must POSIX-single-quote URL");
-  assert.ok(appSrc.includes("GPU_ACCS"), "llama-cpp deploy must restrict accelerator options to GPUs");
-  assert.ok(appSrc.includes('${orp.length} ${t("ex")}'), "overview KPI must use i18n external count");
-  assert.ok(appSrc.includes('en ? "CLI" : t("bo")'), "overview external row must use CLI/Browser badge");
-  assert.ok(appSrc.includes('en ? "ec" : "bo"'), "sessions card must use External CLI/Browser badge");
+  assert.ok(!/\b(?:innerHTML|outerHTML)\b/.test(viewSrc) && !/\b(?:innerHTML|outerHTML)\b/.test(appSrc), "view/app must not use innerHTML/outerHTML");
+  assert.ok(viewSrc.includes('D(apEl, "ps"'), "colab-view must wire real data-ps paused state");
+  assert.ok(viewSrc.includes("failCount >= 3"), "colab-view must trigger disconnected banner after 3 failures");
+  assert.ok(!/name\s*:\s*["']colab_path["']/.test(viewSrc), "panel must not expose writable colab_path input");
+  assert.ok(viewSrc.includes("d.rev < snap.rev"), "panel must reject out-of-order stale snapshots");
+  assert.ok(viewSrc.includes("epk < snapEp"), "panel must track request epoch across mode switches");
+  assert.ok(viewSrc.includes("!snap || snap.syncing"), "cold-start connect must poll immediately while syncing");
+  assert.ok(viewSrc.includes("dimErr !== key"), "banner dismiss must only suppress matching error key");
+  assert.ok(viewSrc.includes("expected_backend_mode"), "panel must send expected_backend_mode on billing actions");
+  assert.ok(viewSrc.includes("created && ep"), "failed-deploy stop CTA must pin created + endpoint");
+  assert.ok(viewSrc.includes("s.env || {}"), "panel must handle env: null on cold start without throwing");
+  assert.ok(viewSrc.includes("endpoint: ds.ep"), "panel must pin endpoint on session actions");
+  assert.ok(viewSrc.includes("cancel_failed"), "panel must keep cancel available on ready/cancel_failed runs");
+  assert.ok(viewSrc.includes("preview_switch"), "panel must preview account switch impact before switching");
+  assert.ok(viewSrc.includes("stop_on_failure"), "panel must expose deploy stop_on_failure");
+  assert.ok(viewSrc.includes("external_name"), "panel must render external_name/uptime");
+  assert.ok(viewSrc.includes("poll_active_secs") && viewSrc.includes("poll_idle_secs"), "settings must expose poll intervals");
+  assert.ok(viewSrc.includes("settings_path") && viewSrc.includes("settings_error"), "settings hot-reload path/error wired");
+  assert.ok(viewSrc.includes("/v1/models"), "OpenAI endpoint curl must target /v1/models");
+  assert.ok(viewSrc.includes("`curl -sS '${cUrl.replace(/'/g, \"'\\\\''\")}'`"), "Copy curl must POSIX-single-quote URL");
+  assert.ok(viewSrc.includes("GPU_ACCS"), "llama-cpp deploy must restrict accelerator options to GPUs");
+  assert.ok(viewSrc.includes('${orp.length} ${t("ex")}'), "overview KPI must use i18n external count");
+  assert.ok(viewSrc.includes('en ? "CLI" : t("bo")'), "overview external row must use CLI/Browser badge");
+  assert.ok(viewSrc.includes('en ? "ec" : "bo"'), "sessions card must use External CLI/Browser badge");
   assert.ok(!html.includes('class="cd"></span>'), "auto chip dot must not collide with .cd card class");
   assert.ok(html.includes("max-width:520px"), "narrow breakpoint must be 520px");
   assert.ok(html.includes("max-width:539px"), "2x2 KPI breakpoint must be 539px");
   assert.ok(html.includes("1360px"), "wide desktop breakpoint must expand up to 1360px");
-  assert.ok(appSrc.includes("pollSeq"), "app.ts must drop stale replies with monotonic pollSeq");
-  assert.ok(appSrc.includes("snapFromCache"), "app.ts must clear snapFromCache on live poll");
-  assert.ok(appSrc.includes("snap?.partial"), "app.ts must force full poll when SSR boot was trimmed");
+  assert.ok(viewSrc.includes("pollSeq"), "colab-view must drop stale replies with monotonic pollSeq");
+  assert.ok(viewSrc.includes("snapFromCache"), "colab-view must clear snapFromCache on live poll");
+  assert.ok(viewSrc.includes("snap?.partial"), "colab-view must force full poll when SSR boot was trimmed");
   assert.ok(
-    appSrc.includes("ewmaRttMs = 0;") &&
-      !appSrc.includes("failCount = 0; down = false; ewmaRttMs = 0;") &&
-      appSrc.includes("void poll(true);"),
+    viewSrc.includes("ewmaRttMs = 0;") &&
+      !viewSrc.includes("failCount = 0; down = false; ewmaRttMs = 0;") &&
+      viewSrc.includes("onHide(); void poll(true);"),
     "visibilitychange visible must preserve down/failCount until poll(true) succeeds and trigger immediate fresh poll"
   );
 });
@@ -312,10 +313,10 @@ test("theme radiogroup implements WAI-ARIA arrow navigation, roving tabindex, an
   assert.equal(press("ArrowLeft", radios[2], { altKey: true }), "dark");
   assert.equal(press("Tab", radios[2]), "dark");
 
-  const appSrc = fs.readFileSync(path.join(panelDir, "app.ts"), "utf8");
-  assert.ok(appSrc.includes('role: "radiogroup"'), "theme wrapper must expose role=radiogroup");
-  assert.ok(appSrc.includes('role: "radio"'), "theme buttons must expose role=radio");
-  assert.ok(appSrc.includes("nextRadioOption") && appSrc.includes("syncRadioGroup"), "theme radiogroup must wire roving tabindex & arrow navigation");
+  const viewSrc = fs.readFileSync(path.join(panelDir, "colab-view.ts"), "utf8");
+  assert.ok(viewSrc.includes('role: "radiogroup"'), "theme wrapper must expose role=radiogroup");
+  assert.ok(viewSrc.includes('role: "radio"'), "theme buttons must expose role=radio");
+  assert.ok(viewSrc.includes("nextRadioOption") && viewSrc.includes("syncRadioGroup"), "theme radiogroup must wire roving tabindex & arrow navigation");
 
   const stylesCss = fs.readFileSync(path.join(panelDir, "styles.css"), "utf8");
   assert.ok(stylesCss.includes("[aria-checked=true]"), "styles.css must style [aria-checked=true] active radio");
@@ -377,8 +378,60 @@ test("single-flight poller enforces maxInFlight === 1 and coalesces overlapping 
   assert.equal(settledCount, 1);
   assert.equal(maxInFlight, 1);
 
-  // Verify app.ts wires single-flight poller and never drops backend-mode forced polls when busy.
-  const appSrc = fs.readFileSync(path.join(panelDir, "app.ts"), "utf8");
-  assert.ok(appSrc.includes("createSingleFlightPoller("), "app.ts must serialize polls via createSingleFlightPoller");
-  assert.ok(!appSrc.includes("if (!busy) void poll(true)"), "backend_mode switch must queue poll(true) rather than dropping it when busy");
+  // Verify colab-view.ts wires single-flight poller and never drops backend-mode forced polls when busy.
+  const viewSrc = fs.readFileSync(path.join(panelDir, "colab-view.ts"), "utf8");
+  assert.ok(viewSrc.includes("createSingleFlightPoller("), "colab-view must serialize polls via createSingleFlightPoller");
+  assert.ok(!viewSrc.includes("if (!busy) void poll(true)"), "backend_mode switch must queue poll(true) rather than dropping it when busy");
+});
+
+test("mountColabView embedded mode mounts .cb-scope[data-embedded], omits standalone header/theme, and cleans up", async () => {
+  const { mountColabView } = await import("../colab-view.ts");
+  type El = { tagName: string; className: string; textContent: string; value: string; checked: boolean; hidden: boolean; name: string; type: string; style: Record<string, string>; dataset: Record<string, string>; attrs: Map<string, string>; children: El[]; listeners: Map<string, Array<(e?: any) => void>>; parent: El | null; append(...ns: any[]): void; replaceChildren(...ns: any[]): void; insertBefore(n: any, r: any): any; remove(): void; setAttribute(k: string, v: string): void; getAttribute(k: string): string | null; removeAttribute(k: string): void; classList: { add(c: string): void; remove(c: string): void; toggle(c: string, f?: boolean): void }; addEventListener(e: string, fn: (ev?: any) => void): void; removeEventListener(e: string, fn: (ev?: any) => void): void; querySelector(s: string): El | null; querySelectorAll(s: string): El[]; closest(s: string): El | null; };
+  const mk = (tag: string): El => {
+    const attrs = new Map<string, string>(), ls = new Map<string, Array<(e?: any) => void>>(), cls = new Set<string>();
+    const el: El = {
+      tagName: tag.toLowerCase(), value: "", checked: false, hidden: false, name: "", type: "", textContent: "", style: {}, dataset: {}, attrs, children: [], listeners: ls, parent: null,
+      get className() { return [...cls].join(" "); }, set className(v: string) { cls.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((c) => cls.add(c)); },
+      classList: { add(c) { cls.add(c); }, remove(c) { cls.delete(c); }, toggle(c, f) { (f ?? !cls.has(c)) ? cls.add(c) : cls.delete(c); } },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k.startsWith("data-")) el.dataset[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = String(v); },
+      getAttribute(k) { return attrs.get(k) ?? null; }, removeAttribute(k) { attrs.delete(k); },
+      append(...ns) { for (const n of ns) if (n && typeof n === "object") { n.parent = el; el.children.push(n); } },
+      replaceChildren(...ns) { el.children.length = 0; el.append(...ns); },
+      insertBefore(n, r) { n.parent = el; const i = r ? el.children.indexOf(r) : -1; i < 0 ? el.children.push(n) : el.children.splice(i, 0, n); return n; },
+      remove() { if (el.parent) el.parent.children = el.parent.children.filter((c) => c !== el); },
+      addEventListener(e, fn) { if (!ls.has(e)) ls.set(e, []); ls.get(e)!.push(fn); },
+      removeEventListener(e, fn) { ls.set(e, (ls.get(e) || []).filter((f) => f !== fn)); },
+      closest(s) { let c: El | null = el; const m = s.match(/^\[([a-z-]+)\]$/i); while (c) { if (m && (c.getAttribute(m[1]) != null || (m[1].startsWith("data-") && m[1].slice(5) in c.dataset))) return c; c = c.parent; } return null; },
+      querySelector(s) { return el.querySelectorAll(s)[0] || null; },
+      querySelectorAll(s) {
+        const res: El[] = [], want = s.split(",").map((x) => x.trim().toLowerCase());
+        const walk = (n: El) => { for (const c of n.children) { if (want.includes(c.tagName) || (s === ".fb" && cls.has("fb"))) res.push(c); walk(c); } };
+        walk(el); return res;
+      },
+    };
+    return el;
+  };
+  const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+  const root = mk("div");
+  const view = mountColabView(root as unknown as HTMLElement, {
+    doc: { hidden: false, documentElement: mk("html"), createElement: mk, createElementNS: (_: string, t: string) => mk(t), getElementById: () => null, addEventListener() {}, removeEventListener() {} } as unknown as Document,
+    embedded: true, initialLang: "en", initialReady: true, initialCanCallTools: true,
+    initialBoot: { rev: 5, backend_mode: "mock", usage: { projected_balance_cu: 90 }, sessions: [{ display_name: "g4", hardware: "G4", endpoint: "ep1" }] },
+    callTool: async (tool, args) => { calls.push({ tool, args }); return { structuredContent: { rev: 6 } }; },
+  });
+  const scope = root.children[0];
+  assert.equal(scope.className, "cb-scope");
+  assert.equal(scope.getAttribute("data-embedded"), "1");
+  assert.equal(root.querySelectorAll("header").length, 0);
+  const newGpu = scope.querySelectorAll("button").find((b) => b.dataset.a === "ng0");
+  assert.ok(newGpu);
+  scope.listeners.get("click")?.[0]({ target: newGpu });
+  const startBtn = scope.querySelectorAll("button").find((b) => b.dataset.a === "pv");
+  assert.ok(startBtn);
+  scope.listeners.get("click")?.[0]({ target: startBtn });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(calls[0]?.tool, "colab_session_action");
+  assert.equal(calls[0]?.args.action, "provision");
+  view.destroy();
+  assert.equal(root.children.length, 0);
 });
