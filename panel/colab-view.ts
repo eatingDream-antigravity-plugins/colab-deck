@@ -1,6 +1,6 @@
 import type { ThemePreference, ToolCallResult } from "./kit/bridge.ts";
 import { tr, fmtDur, fmtCu, fmtErr, projectChart, type BalancePoint, type Locale, type LocalizedText } from "./i18n.ts";
-import { adaptPollDelay, canSchedulePoll, createSingleFlightPoller, updateEwmaRtt } from "./sync.ts";
+import { adaptPollDelay, canSchedulePoll, createHostRpcGate, createSingleFlightPoller, updateEwmaRtt, type HostRpcGate } from "./sync.ts";
 import { nextRadioOption, syncRadioGroup } from "./a11y.ts";
 
 export interface ColabAccount { id: string; label?: string; email?: string | null; auth_mode?: string; }
@@ -56,6 +56,7 @@ export interface ColabHostAdapter {
   initialCanCallTools?: boolean;
   canCallTools?: () => boolean;
   isHidden?: () => boolean;
+  rpcGate?: HostRpcGate;
   callTool: (tool: string, args: Record<string, unknown>) => Promise<ColabMcpToolResult | undefined>;
   connectBridge?: () => Promise<boolean>;
   onSaveCache?: (snap: ColabSnap) => void;
@@ -88,7 +89,7 @@ type ElemAttrs = string | Record<string, unknown> | null | undefined;
 type ElemChild = Node | string | number | boolean | null | undefined;
 
 export function mountColabView(root: HTMLElement, host: ColabHostAdapter): ColabViewHandle {
-  const DC = host.doc, win = host.win, embedded = host.embedded;
+  const DC = host.doc, win = host.win, embedded = host.embedded, rpcGate = host.rpcGate ?? createHostRpcGate();
   const ST = String, CT = clearTimeout, OA = Object.assign, OE = Object.entries;
   const { round: MR, max: MX, min: MN } = Math, NF = Number.isFinite, NI = Number.isInteger;
   const ACCS = "G4 A100 H100 L4 T4 NONE V5E1 V6E1".split(" "), GPU_ACCS = ACCS.slice(0, 5), NO_HM = new Set(["L4", "V5E1", "V6E1"]);
@@ -556,7 +557,7 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
     } finally {
       if (seq === pollSeq) { busy = false; swEl.classList.remove("on"); }
     }
-  }, schedulePoll);
+  }, schedulePoll, rpcGate);
   function poll(force = false): Promise<void> {
     if (destroyed || (embedded && !host.onRefresh)) return Promise.resolve();
     if (embedded) { if (force) host.onRefresh?.(); return Promise.resolve(); }
@@ -565,9 +566,11 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
   }
   async function act(tool: string, args: Record<string, unknown>, msgOk?: string) {
     try {
-      const { d, epk } = await rpc(tool, args);
-      if (destroyed) return null;
-      bnr = null; dimErr = null; syncBnr(); onSnap(d, epk); if (msgOk) flash(msgOk); return d;
+      return await rpcGate.runAction(async () => {
+        const { d, epk } = await rpc(tool, args);
+        if (destroyed) return null;
+        bnr = null; dimErr = null; syncBnr(); onSnap(d, epk); if (msgOk) flash(msgOk); return d;
+      });
     } catch (e) { if (!destroyed) { const err = e as RpcError; showErr(errCode(err, "bridge_rpc"), err.message || ST(err), err.loc); } return null; }
   }
   const A1 = (tl: string, ac: string, ex: Record<string, unknown>, m?: string) => act(tl, OA({ action: ac }, ex), m), okP = (n: number | null, lo: number): n is number => n != null && NI(n) && n >= lo && n <= 65535;

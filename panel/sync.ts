@@ -85,6 +85,44 @@ export function canSchedulePoll(connOk: boolean, down: boolean, auto: boolean, h
   return (connOk || down) && auto && !hidden && embedded;
 }
 
+export interface HostRpcGate {
+  runAction<T>(fn: () => Promise<T>): Promise<T>;
+  runPoll<T>(fn: () => Promise<T>): Promise<T>;
+  isBusy(): boolean;
+  inFlightCount(): number;
+}
+
+export function createHostRpcGate(): HostRpcGate {
+  let busy = false;
+  let inFlight = 0;
+  const actionQueue: Array<() => void> = [];
+  const pollQueue: Array<() => void> = [];
+  const run = async <T>(isAction: boolean, fn: () => Promise<T>): Promise<T> => {
+    if (busy) {
+      await new Promise<void>((resolve) => {
+        (isAction ? actionQueue : pollQueue).push(resolve);
+      });
+    } else {
+      busy = true;
+    }
+    inFlight += 1;
+    try {
+      return await fn();
+    } finally {
+      inFlight -= 1;
+      const next = actionQueue.shift() ?? pollQueue.shift();
+      if (next) next();
+      else busy = false;
+    }
+  };
+  return {
+    runAction: (fn) => run(true, fn),
+    runPoll: (fn) => run(false, fn),
+    isBusy: () => busy,
+    inFlightCount: () => inFlight,
+  };
+}
+
 export interface SingleFlightPoller {
   trigger(force?: boolean): Promise<void>;
   isBusy(): boolean;
@@ -92,27 +130,41 @@ export interface SingleFlightPoller {
 }
 
 /**
- * Enforces `maxInFlight = 1` across periodic and user-forced polls:
- * - Concurrent non-force polls are dropped while a poll is in flight.
- * - Any forced poll arriving while busy sets `queuedForce = true` and runs once
- *   immediately after the in-flight poll settles (coalescing multiple forced triggers).
+ * Enforces `maxInFlight = 1` across periodic polls, user-forced polls, and optional shared `HostRpcGate`:
+ * - Concurrent non-force polls are dropped while a poll is waiting or in flight.
+ * - Forced polls arriving before a gated poll starts upgrade that pending poll in place;
+ *   forced polls arriving while a poll is already on the wire set `queuedForce = true` and run once after.
  */
 export function createSingleFlightPoller(
   run: (force: boolean) => Promise<void>,
-  onSettled?: () => void
+  onSettled?: () => void,
+  gate?: HostRpcGate
 ): SingleFlightPoller {
   let busy = false;
+  let started = false;
+  let pendingForce = false;
   let queuedForce = false;
   const trigger = async (force = false): Promise<void> => {
     if (busy) {
-      if (force) queuedForce = true;
+      if (force) {
+        if (started) queuedForce = true;
+        else pendingForce = true;
+      }
       return;
     }
     busy = true;
+    started = false;
+    pendingForce = force;
     try {
-      await run(force);
+      const exec = async (): Promise<void> => {
+        started = true;
+        await run(pendingForce);
+      };
+      if (gate) await gate.runPoll(exec);
+      else await exec();
     } finally {
       busy = false;
+      started = false;
       if (queuedForce) {
         queuedForce = false;
         void trigger(true);
@@ -124,6 +176,6 @@ export function createSingleFlightPoller(
   return {
     trigger,
     isBusy: () => busy,
-    hasQueuedForce: () => queuedForce,
+    hasQueuedForce: () => queuedForce || (busy && !started && pendingForce),
   };
 }
