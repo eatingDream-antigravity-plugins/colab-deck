@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.11](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.10...v0.3.11) (2026-11-30)
+
+
+### Bug Fixes
+
+* **kit:** sync agy-mcp-kit v0.4.7 inline auto-resize ([#39](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/39)) ([220fdd5](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/220fdd538184bb75d2e94cc743f5e1dbec984cd0))
+
 ## [0.3.10](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.9...v0.3.10) (2026-11-30)
 
 
