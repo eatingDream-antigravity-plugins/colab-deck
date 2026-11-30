@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.8](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.7...v0.3.8) (2026-11-30)
+
+
+### Bug Fixes
+
+* **panel,tests:** resolve colab-deck[#32](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/32) a11y, touch targets, warm-read parity, and kit sync ([#33](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/33)) ([893d233](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/893d2332544a580ff2ccb2d99cce1464de656f76))
+
 ## [0.3.7](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.3.6...v0.3.7) (2026-11-29)
 
 
