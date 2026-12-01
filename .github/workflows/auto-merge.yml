@@ -2,7 +2,7 @@ name: Auto Merge
 
 on:
   workflow_run:
-    workflows: ["CI"]
+    workflows: ["CI", "Release Please"]
     types: [completed]
   check_suite:
     types: [completed]
@@ -11,7 +11,7 @@ on:
   pull_request_review_comment:
     types: [created]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    types: [opened, synchronize, reopened, closed, ready_for_review, converted_to_draft, edited, labeled, unlabeled]
   workflow_dispatch:
 
 permissions:
@@ -169,7 +169,14 @@ jobs:
             return [...byKey.values()];
           }
 
-          function hasUndisposedOutsideDiff(reviews, comments) {
+          function hasUndisposedOutsideDiff(reviews, comments, headSha, prBody) {
+            const bodyLow = (prBody || "").toLowerCase();
+            if (
+              bodyLow.includes("outside-diff-disposed: all") ||
+              (headSha && bodyLow.includes(`outside-diff-disposed: ${headSha.slice(0, 7).toLowerCase()}`))
+            ) {
+              return false;
+            }
             const humanComments = (comments || []).filter((c) => {
               const login = (c?.author?.login || "").trim();
               return login && !/\[bot\]$/i.test(login) && !AI_REVIEW_BOT_RE.test(login) && login !== "github-actions";
@@ -177,6 +184,7 @@ jobs:
             for (const rv of reviews || []) {
               const author = rv?.author?.login || "";
               if (!AI_REVIEW_BOT_RE.test(author)) continue;
+              if (headSha && rv?.commit?.oid && rv.commit.oid !== headSha) continue;
               const body = rv?.body || "";
               const hdr = OUTSIDE_DIFF_HEADER_RE.exec(body);
               if (!hdr) continue;
@@ -187,6 +195,7 @@ jobs:
               const tags = [...section.matchAll(/<!--\s*cr-comment:v1:([A-Za-z0-9_-]+)\s*-->/g)].map((m) => m[1]);
               const keys = tags.length > 0 ? tags : [null];
               for (const tag of keys) {
+                if (tag && bodyLow.includes(`outside-diff-disposed: ${tag.toLowerCase()}`)) continue;
                 const disposed = humanComments.some((c) => {
                   const cMs = Date.parse(c?.createdAt || "") || 0;
                   if (submittedMs > 0 && cMs > 0 && cMs < submittedMs) return false;
@@ -238,6 +247,9 @@ jobs:
           const workflows = wfRes.data?.workflows || [];
           const ciWorkflow = workflows.find(
             (w) => w.state === "active" && (/\/ci\.ya?ml$/i.test(w.path || "") || /^ci$/i.test(w.name || "")),
+          );
+          const rpWorkflow = workflows.find(
+            (w) => w.state === "active" && (/\/release-please.*\.ya?ml$/i.test(w.path || "") || /^release please$/i.test(w.name || "")),
           );
           const crCfgRes = await ghRest(`/repos/${repo}/contents/.coderabbit.yaml?ref=main`);
           if (!crCfgRes.ok && crCfgRes.status !== 404) {
@@ -358,7 +370,7 @@ jobs:
               : (c.status || "").toUpperCase();
           }
 
-          async function evaluatePr(pr) {
+          async function evaluatePr(pr, allPrs, mergedSiblingInPass) {
             if (!pr || pr.isDraft) return { allow: false, reason: "draft" };
             if ((pr.headRepository?.nameWithOwner || "").toLowerCase() !== repo.toLowerCase()) {
               return { allow: false, reason: "external fork PR" };
@@ -439,6 +451,49 @@ jobs:
                   };
                 }
               }
+              if (!labels.has("release-now") && !labels.has("emergency")) {
+                if (mergedSiblingInPass) {
+                  return {
+                    allow: false,
+                    reason: "deferring Release Please PR until Release Please incorporates sibling PR merged in this pass",
+                  };
+                }
+                const activeSiblings = (allPrs || []).filter((other) => {
+                  if (!other || other.number === pr.number) return false;
+                  if (other.isDraft) return false;
+                  if ((other.headRepository?.nameWithOwner || "").toLowerCase() !== repo.toLowerCase()) return false;
+                  if (other.baseRefName !== "main") return false;
+                  if (other.headRefName?.startsWith("release-please--")) return false;
+                  if (/^\s*\[?wip\]?[:\s]/i.test(other.title || "")) return false;
+                  const oLabels = new Set((other.labels?.nodes || []).map((l) => (l?.name || "").toLowerCase()));
+                  for (const h of HOLD_LABELS) {
+                    if (oLabels.has(h)) return false;
+                  }
+                  const otherAuthor = other.author?.login || "";
+                  if (DEPENDABOT_RE.test(otherAuthor) && !classifyDependabot(other.title, other.body).allow) {
+                    return false;
+                  }
+                  return true;
+                });
+                if (activeSiblings.length > 0) {
+                  const refs = activeSiblings.map((o) => `#${o.number}`).join(", ");
+                  return {
+                    allow: false,
+                    reason: `deferring Release Please PR to coalesce with ${activeSiblings.length} in-flight sibling PR(s): ${refs} (add "release-now" label to override)`,
+                  };
+                }
+                if (rpWorkflow) {
+                  const rpRunsRes = await ghRest(`/repos/${repo}/actions/workflows/${rpWorkflow.id}/runs?branch=main&per_page=5`);
+                  if (rpRunsRes.ok) {
+                    const rpRunning = (rpRunsRes.data?.workflow_runs || []).some(
+                      (r) => r.status !== "completed" && String(r.id) !== currentRunId,
+                    );
+                    if (rpRunning) {
+                      return { allow: false, reason: "Release Please workflow is currently running on main" };
+                    }
+                  }
+                }
+              }
               return { allow: true, lane: "release-please", reason: "Release Please PR CI green" };
             }
 
@@ -447,7 +502,7 @@ jobs:
               return { allow: dep.allow, lane: "dependabot", reason: dep.reason };
             }
 
-            if (hasUndisposedOutsideDiff(pr.reviews?.nodes, pr.comments?.nodes)) {
+            if (hasUndisposedOutsideDiff(pr.reviews?.nodes, pr.comments?.nodes, headSha, pr.body)) {
               return { allow: false, reason: "undisposed Outside-diff-range review comment" };
             }
 
@@ -469,10 +524,15 @@ jobs:
 
           const maxPasses = eventName === "pull_request_review_comment" ? 4 : 1;
           for (let pass = 0; pass < maxPasses; pass++) {
-            const prs = await fetchOpenPrs();
+            const prs = (await fetchOpenPrs()).sort((a, b) => {
+              const aRel = a.headRefName?.startsWith("release-please--") ? 1 : 0;
+              const bRel = b.headRefName?.startsWith("release-please--") ? 1 : 0;
+              return aRel - bRel;
+            });
             let waitThreads = false;
+            let mergedSiblingInPass = false;
             for (const pr of prs) {
-              const verdict = await evaluatePr(pr);
+              const verdict = await evaluatePr(pr, prs, mergedSiblingInPass);
               console.log(`PR #${pr.number} (${pr.headRefName} @ ${pr.headRefOid?.slice(0, 7)}): allow=${verdict.allow} (${verdict.reason})`);
               if (!verdict.allow) {
                 if (verdict.threadsOnly) waitThreads = true;
@@ -506,6 +566,9 @@ jobs:
                 if (!mergeRes.ok) {
                   console.error(`Merge PR #${pr.number} returned HTTP ${mergeRes.status}: ${mergeRes.text}`);
                   continue;
+                }
+                if (verdict.lane !== "release-please") {
+                  mergedSiblingInPass = true;
                 }
                 console.log(`Merged PR #${pr.number} (${verdict.lane}) -> ${mergeRes.data?.sha || "ok"}`);
                 const encodedRef = pr.headRefName.split("/").map(encodeURIComponent).join("/");
