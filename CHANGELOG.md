@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.2](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.4.1...v0.4.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **panel:** sync Panel Kit v0.5.1 (fa2377ac7ab4) ([#50](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/50)) ([e734f48](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/e734f48760121a989bd0e71ed43050e9a96d35b6))
+
 ## [0.4.1](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.4.0...v0.4.1) (2026-11-30)
 
 
