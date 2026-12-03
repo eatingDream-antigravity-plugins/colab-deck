@@ -13,6 +13,8 @@ const BG_VAR = "--color-background-primary";
 const VSCODE_BG_VAR = "--vscode-editor-background";
 const JSONRPC_VER = "2.0";
 const UI_NOTIF_PREFIX = "ui/notifications/";
+const DEFAULT_INIT_PROBE_DELAYS_MS: readonly number[] = [120, 350, 800, 1_600, 3_200];
+const LOAD_PROBE_GRACE_MS = 25;
 
 export type DocumentTheme = "light" | "dark";
 export type ThemePreference = "system" | "light" | "dark";
@@ -112,6 +114,7 @@ export interface BridgeComputedStyle {
 }
 
 export interface BridgeDocument {
+  readyState?: string;
   documentElement?: BridgeRootElement | null;
   body?: BridgeBodyTarget | null;
   defaultView?: BridgeWindowLike | null;
@@ -140,8 +143,8 @@ export interface BridgeWindow {
   innerWidth?: number;
   requestAnimationFrame?: (callback: () => void) => unknown;
   getComputedStyle?: (elt: unknown) => BridgeComputedStyle;
-  addEventListener?(type: "message", listener: (ev: BridgeMessageEvent) => void): void;
-  removeEventListener?(type: "message", listener: (ev: BridgeMessageEvent) => void): void;
+  addEventListener?(type: "message" | "load", listener: (ev: BridgeMessageEvent) => void): void;
+  removeEventListener?(type: "message" | "load", listener: (ev: BridgeMessageEvent) => void): void;
 }
 
 export type BridgeWindowLike = Window | BridgeWindow;
@@ -168,6 +171,7 @@ export interface ConnectOptions {
   retries?: number;
   retryDelayMs?: number;
   timeoutMs?: number;
+  initProbeDelaysMs?: readonly number[];
 }
 
 export interface RequestOptions {
@@ -242,8 +246,6 @@ interface PendingEntry {
   reject: (reason: Error) => void;
   isInit: boolean;
   progressToken: string | number | null;
-  timer: ReturnType<typeof setTimeout>;
-  hardTimer: ReturnType<typeof setTimeout>;
   clearTimers(): void;
   reset(): void;
 }
@@ -822,6 +824,7 @@ export function App(
   let connPromise: Promise<void> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retryCancel: (() => void) | null = null;
+  let cancelActiveInit: ((reason: string) => void) | null = null;
   let listening = false;
   let resizeObserver: ResizeObserverLike | null = null;
   let lastRttMs: number | null = null;
@@ -1131,20 +1134,20 @@ export function App(
         reject(new Error(`Timeout: ${method}`));
       };
       const startTimer = (): ReturnType<typeof setTimeout> => setTimeout(expire, timeoutMs);
+      let timer = startTimer();
+      const hardTimer = setTimeout(expire, hardCapMs);
       const entry: PendingEntry = {
         resolve: resolve as (value: unknown) => void,
         reject,
         isInit: method === "ui/initialize",
         progressToken,
-        timer: startTimer(),
-        hardTimer: setTimeout(expire, hardCapMs),
         clearTimers() {
-          clearTimeout(entry.timer);
-          clearTimeout(entry.hardTimer);
+          clearTimeout(timer);
+          clearTimeout(hardTimer);
         },
         reset() {
-          clearTimeout(entry.timer);
-          entry.timer = startTimer();
+          clearTimeout(timer);
+          timer = startTimer();
         },
       };
       pending.set(id, entry);
@@ -1154,6 +1157,128 @@ export function App(
         entry.clearTimers();
         pending.delete(id);
         reject(err);
+      }
+    });
+  }
+
+  function requestInitializeAttempt(
+    myEpoch: number,
+    timeoutMs: number,
+    probeDelays: readonly number[],
+    allowLoadProbe: boolean
+  ): Promise<InitializeResult> {
+    return new Promise<InitializeResult>((resolve, reject) => {
+      const initIds = new Set<number>();
+      const probeTimers: Array<ReturnType<typeof setTimeout>> = [];
+      let loadListenerAttached = false;
+      let attemptTimer: ReturnType<typeof setTimeout> | null = null;
+      let settled = false;
+
+      const onWindowLoad = (): void => {
+        if (loadListenerAttached && win?.removeEventListener) {
+          (win as BridgeWindow).removeEventListener?.("load", onWindowLoad);
+          loadListenerAttached = false;
+        }
+        if (settled || myEpoch !== connEpoch) return;
+        const delay = Math.min(LOAD_PROBE_GRACE_MS, Math.max(0, Math.floor(timeoutMs / 4)));
+        const t = setTimeout(() => {
+          sendProbe();
+        }, delay);
+        probeTimers.push(t);
+      };
+
+      const cleanup = (): void => {
+        if (attemptTimer !== null) {
+          clearTimeout(attemptTimer);
+          attemptTimer = null;
+        }
+        for (const t of probeTimers) {
+          clearTimeout(t);
+        }
+        probeTimers.length = 0;
+        if (loadListenerAttached && win?.removeEventListener) {
+          (win as BridgeWindow).removeEventListener?.("load", onWindowLoad);
+          loadListenerAttached = false;
+        }
+        for (const id of initIds) {
+          const entry = pending.get(id);
+          if (entry) {
+            entry.clearTimers();
+            pending.delete(id);
+          }
+        }
+        initIds.clear();
+        if (cancelActiveInit === abortAttempt) {
+          cancelActiveInit = null;
+        }
+      };
+
+      const settleResolve = (val: InitializeResult): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      };
+
+      const settleReject = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const abortAttempt = (reason: string): void => {
+        settleReject(new Error(reason));
+      };
+
+      const sendProbe = (): void => {
+        if (settled || myEpoch !== connEpoch) return;
+        const id = nextId++;
+        const entry: PendingEntry = {
+          resolve: (val: unknown) => settleResolve(val as InitializeResult),
+          reject: (err: Error) => settleReject(err),
+          isInit: true,
+          progressToken: null,
+          clearTimers() {},
+          reset() {},
+        };
+        initIds.add(id);
+        pending.set(id, entry);
+        try {
+          post({
+            jsonrpc: JSONRPC_VER,
+            id,
+            method: "ui/initialize",
+            params: { appInfo, appCapabilities: caps, protocolVersion: LATEST_PROTOCOL_VERSION },
+          });
+        } catch (err) {
+          pending.delete(id);
+          initIds.delete(id);
+          settleReject(err instanceof Error ? err : new Error(String(err)));
+        }
+      };
+
+      cancelActiveInit = abortAttempt;
+      attemptTimer = setTimeout(() => {
+        settleReject(new Error("Timeout: ui/initialize"));
+      }, timeoutMs);
+
+      sendProbe();
+      if (settled) return;
+
+      const docReadyState = (doc as { readyState?: unknown } | null)?.readyState;
+      const waitForLoad =
+        allowLoadProbe && (docReadyState === "loading" || docReadyState === "interactive");
+      if (waitForLoad && win?.addEventListener) {
+        (win as BridgeWindow).addEventListener?.("load", onWindowLoad);
+        loadListenerAttached = true;
+      }
+
+      for (const delayMs of probeDelays) {
+        const t = setTimeout(() => {
+          sendProbe();
+        }, delayMs);
+        probeTimers.push(t);
       }
     });
   }
@@ -1183,6 +1308,11 @@ export function App(
     detachListener();
     resizeObserver?.disconnect();
     resizeObserver = null;
+    if (cancelActiveInit) {
+      const cancel = cancelActiveInit;
+      cancelActiveInit = null;
+      cancel(reason);
+    }
     teardownPending(reason);
   }
 
@@ -1289,6 +1419,19 @@ export function App(
     const retryDelayMs = Number.isFinite(rawDelay) && rawDelay >= 0 ? rawDelay : 200;
     const rawTimeout = Number(connectOpts.timeoutMs ?? 20_000);
     const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 20_000;
+    const rawProbeDelays =
+      connectOpts.initProbeDelaysMs !== undefined
+        ? connectOpts.initProbeDelaysMs
+        : DEFAULT_INIT_PROBE_DELAYS_MS;
+    const probeDelays: number[] = [];
+    for (const d of rawProbeDelays) {
+      const n = Number(d);
+      if (Number.isFinite(n) && n > 0 && n < timeoutMs) {
+        probeDelays.push(n);
+      }
+    }
+    const allowLoadProbe =
+      connectOpts.initProbeDelaysMs === undefined || probeDelays.length > 0;
 
     const p = (async () => {
       let lastErr: unknown = null;
@@ -1298,10 +1441,11 @@ export function App(
         }
         attachListener();
         try {
-          const res = await request<InitializeResult>(
-            "ui/initialize",
-            { appInfo, appCapabilities: caps, protocolVersion: LATEST_PROTOCOL_VERSION },
-            { timeoutMs }
+          const res = await requestInitializeAttempt(
+            myEpoch,
+            timeoutMs,
+            probeDelays,
+            allowLoadProbe
           );
           if (myEpoch !== connEpoch) {
             throw new Error("Closed");
