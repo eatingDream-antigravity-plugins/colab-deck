@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "kit": "agy-mcp-kit",
-  "kitVersion": "0.5.0",
-  "kitCommit": "0032cc82fa78be3f3ff211e7f6362861538ead66",
+  "kitVersion": "0.5.1",
+  "kitCommit": "fa2377ac7ab44f66a4faacef3b263f7c5346e533",
   "files": {
     "THIRD_PARTY_LICENSES/agy-mcp-kit-LICENSE": {
       "source": "LICENSE"
