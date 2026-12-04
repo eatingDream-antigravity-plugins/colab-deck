@@ -1,0 +1,441 @@
+//! Active deployment worker loop, tunnel readiness waits, cleanup, and cancellation.
+
+use super::coordinator::{
+    allocation_stopped, verify_backend_mode, verify_target_account, wait_for, ColabCoordinator,
+    ManagedRun, PanelSnapshot, Reservation, StopRequest,
+};
+use super::provision_ops::format_prov_event;
+use crate::error::{Error, ErrorKind, Result};
+use crate::plugins::{cancel_vm_run, launch_detached, poll_vm_run, InstalledPlugin};
+use crate::provision::{ProvisionEvent, ProvisionSpec};
+use crate::sessions::StopReason;
+use crate::settings::{BackendMode, Defaults};
+use crate::tunnel::{TunnelInfo, TunnelSpec, TunnelState};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+impl ColabCoordinator {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_deploy(
+        self: &Arc<Self>,
+        run: &mut ManagedRun,
+        plugin: &InstalledPlugin,
+        spec: ProvisionSpec,
+        defaults: Defaults,
+        reservation: Option<Reservation>,
+        env: Vec<(String, String)>,
+        secrets: &[String],
+    ) -> Result<()> {
+        let ctx = &run.context;
+        let cancel = &run.cancel;
+        let name = &run.info.session;
+        let rid = &run.info.run_id;
+        let backend = ctx.backend.as_ref();
+        let account = &ctx.key.id;
+        if run.info.created {
+            let endpoint = self.allocate(
+                ctx,
+                &spec,
+                defaults.guard.clone(),
+                &defaults,
+                cancel,
+                &mut |event| {
+                    let zh = self.state.lock().unwrap().settings.locale == "zh-CN";
+                    self.update_run(rid, |r| {
+                        if r.info.state == "stopped" {
+                            return;
+                        }
+                        if let ProvisionEvent::EndpointRecorded { endpoint } = &event {
+                            r.info.endpoint = Some(endpoint.clone());
+                        }
+                        if r.info.state == "running" {
+                            r.info.message = format_prov_event(&event, zh);
+                        }
+                    })
+                },
+            )?;
+            run.info.endpoint = Some(endpoint.clone());
+            self.with_endpoint(&ctx.key, &endpoint, || {
+                cancel.check()?;
+                let pin = self.pin_named_state(ctx, name, &endpoint)?.map(Arc::new);
+                self.register_deploy(ctx, &run.info, &endpoint, true)?;
+                run.pinned = pin.clone();
+                self.update_run(rid, |r| r.pinned = pin);
+                Ok(())
+            })?;
+        }
+        drop(reservation);
+        let endpoint = run
+            .info
+            .endpoint
+            .as_deref()
+            .ok_or_else(allocation_stopped)?;
+        cancel.check()?;
+        if backend.is_mock() {
+            for (stage, progress) in [
+                ("detect", 0.2),
+                ("plan", 0.4),
+                ("download", 0.65),
+                ("server", 0.85),
+                ("warmup", 1.0),
+            ] {
+                cancel.check()?;
+                self.update_running_run(rid, |r| {
+                    r.info.stage = Some(stage.into());
+                    r.info.progress = Some(progress);
+                    r.info.message = format!("Demo deployment: {stage}");
+                });
+                thread::sleep(Duration::from_millis(120));
+            }
+        } else {
+            let pinned = &run
+                .pinned
+                .as_ref()
+                .ok_or_else(allocation_stopped)?
+                .path()
+                .join("sessions.json");
+            self.with_endpoint(&ctx.key, endpoint, || {
+                cancel.check()?;
+                self.require_deploy_lease(ctx.key.mode, endpoint, rid)?;
+                launch_detached(
+                    backend, account, ctx.auth, pinned, name, plugin, rid, env, secrets, cancel,
+                )
+            })?;
+            let mut failures = 0;
+            let deadline = Instant::now() + Duration::from_secs(3600);
+            loop {
+                wait_for(cancel, Duration::from_secs(3))?;
+                if Instant::now() >= deadline {
+                    return Err(Error::new(
+                        ErrorKind::ExecTimeout,
+                        "plugin deployment timed out",
+                    ));
+                }
+                cancel.check()?;
+                let reply = poll_vm_run(
+                    backend, account, ctx.auth, pinned, name, rid, secrets, cancel,
+                );
+                let status = match reply {
+                    Ok(reply) => {
+                        failures = 0;
+                        reply
+                    }
+                    Err(_) if failures < 2 => {
+                        failures += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                self.update_running_run(rid, |r| {
+                    r.info.stage = status.stage;
+                    r.info.progress = status.progress;
+                    r.info.message = status.message.clone();
+                    r.info.outputs = status.outputs;
+                    r.info.log_tail = status.log_tail;
+                });
+                match status.state.as_str() {
+                    "ready" => break,
+                    "failed" => return Err(Error::new(ErrorKind::Other, status.message)),
+                    "running" => {}
+                    _ => {
+                        return Err(Error::new(
+                            ErrorKind::Parse,
+                            "unrecognized plugin run state",
+                        ))
+                    }
+                }
+            }
+        }
+        cancel.check()?;
+        if !run.info.endpoints.is_empty() {
+            self.update_running_run(rid, |r| {
+                r.info.stage = Some("tunnel".into());
+                r.info.message = "Waiting for the port…".into();
+            });
+        }
+        self.with_endpoint(&ctx.key, endpoint, || {
+            self.require_deploy_lease(ctx.key.mode, endpoint, rid)?;
+            for ep in &mut run.info.endpoints {
+                cancel.check()?;
+                let tunnel = self
+                    .open_pinned_tunnel(
+                        ctx,
+                        TunnelSpec {
+                            account_id: account.clone(),
+                            auth_mode: ctx.auth,
+                            session: name.clone(),
+                            endpoint: Some(endpoint.to_owned()),
+                            local_port: ep.remote_port,
+                            remote_port: ep.remote_port,
+                            health_path: ep.health.clone(),
+                        },
+                    )
+                    .map_err(|mut error| {
+                        error.message = format!(
+                            "Cannot open required tunnel for VM port {}. {}",
+                            ep.remote_port, error.message
+                        );
+                        error
+                    })?;
+                ep.tunnel_id = Some(tunnel.id);
+                ep.local_url = Some(tunnel.local_url);
+            }
+            Ok(())
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(80);
+        loop {
+            cancel.check()?;
+            let mut ready = true;
+            for ep in &run.info.endpoints {
+                match ep.tunnel_id.and_then(|id| self.tunnels.get(id)) {
+                    Some(tunnel)
+                        if tunnel.state == TunnelState::Up
+                            && (ep.health.is_none() || tunnel.healthy == Some(true)) => {}
+                    Some(TunnelInfo {
+                        state: TunnelState::Failed { error },
+                        ..
+                    }) => return Err(error),
+                    Some(TunnelInfo {
+                        state: TunnelState::Stopped,
+                        ..
+                    })
+                    | None => {
+                        return Err(Error::new(
+                            ErrorKind::ConnectionLost,
+                            "required deploy tunnel was closed",
+                        ));
+                    }
+                    _ => ready = false,
+                }
+            }
+            if ready {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    ErrorKind::ExecTimeout,
+                    "required deploy tunnel or service did not become healthy",
+                ));
+            }
+            wait_for(cancel, Duration::from_millis(150))?;
+        }
+        let accepted = self.with_endpoint(&ctx.key, endpoint, || {
+            cancel.check()?;
+            self.require_deploy_lease(ctx.key.mode, endpoint, rid)?;
+            let mut state = self.state.lock().unwrap();
+            let can_accept = state
+                .runs
+                .iter()
+                .find(|entry| entry.info.run_id == *rid)
+                .is_some_and(|entry| !cancel.is_cancelled() && entry.info.state == "running");
+            if !can_accept {
+                return Ok(false);
+            }
+            Ok(state
+                .runs
+                .make_mut()
+                .iter_mut()
+                .find(|entry| entry.info.run_id == *rid)
+                .is_some_and(|entry| {
+                    entry.info.endpoints = run.info.endpoints.clone();
+                    entry.info.state = "ready".into();
+                    entry.info.message = "Ready".into();
+                    entry.info.progress = Some(1.0);
+                    entry.worker_active = false;
+                    true
+                }))
+        })?;
+        self.publish();
+        if accepted {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorKind::Cancelled, "deployment cancelled"))
+        }
+    }
+
+    pub(super) fn update_run(&self, run_id: &str, update: impl FnOnce(&mut ManagedRun)) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(run) = state
+                .runs
+                .make_mut()
+                .iter_mut()
+                .find(|r| r.info.run_id == run_id)
+            {
+                update(run);
+            }
+        }
+        self.publish();
+    }
+
+    fn update_running_run(&self, run_id: &str, update: impl FnOnce(&mut ManagedRun)) {
+        self.update_run(run_id, |run| {
+            if run.info.state == "running" {
+                update(run);
+            }
+        });
+    }
+
+    pub(super) fn cleanup_run(&self, run: &ManagedRun, release_on_failure: bool) -> Result<()> {
+        for id in run.info.endpoints.iter().filter_map(|ep| ep.tunnel_id) {
+            self.tunnels.close(id);
+        }
+        let ctx = &run.context;
+        let Some(endpoint) = run.info.endpoint.as_deref() else {
+            return Ok(());
+        };
+        self.with_endpoint(&ctx.key, endpoint, || {
+            let release_runtime = release_on_failure || run.cancel.is_cancelled();
+            let (already_released, release, leased) =
+                self.update_ledger(ctx.key.mode, |ledger| {
+                    if ledger.released_since(&ctx.key.id, endpoint, 0) {
+                        return Ok((true, false, false));
+                    }
+                    let Some(deployment) = ledger.deployments.get(endpoint) else {
+                        return Ok((false, release_runtime && run.info.created, false));
+                    };
+                    let only_user = deployment.runs.keys().all(|id| id == &run.info.run_id);
+                    let release =
+                        release_runtime && (deployment.owned || run.info.created) && only_user;
+                    Ok((
+                        false,
+                        release,
+                        deployment.runs.contains_key(&run.info.run_id),
+                    ))
+                })?;
+            if already_released {
+                return Ok(());
+            }
+            if release {
+                if self
+                    .stop_endpoint(
+                        ctx,
+                        &run.info.session,
+                        endpoint,
+                        StopRequest::Start(StopReason::Provision, Some(&run.info.run_id)),
+                        None,
+                    )?
+                    .confirmed
+                {
+                    return Ok(());
+                }
+                return Err(Error::new(
+                    ErrorKind::OrphanSuspected,
+                    "runtime cleanup is pending confirmation",
+                ));
+            }
+
+            if leased && !ctx.backend.is_mock() {
+                let remote = (|| {
+                    let pin = match &run.pinned {
+                        Some(pin) => pin.clone(),
+                        None => Arc::new(
+                            self.pin_named_state(ctx, &run.info.session, endpoint)?
+                                .ok_or_else(allocation_stopped)?,
+                        ),
+                    };
+                    cancel_vm_run(
+                        ctx.backend.as_ref(),
+                        &ctx.key.id,
+                        ctx.auth,
+                        &pin.path().join("sessions.json"),
+                        &run.info.session,
+                        &run.info.run_id,
+                    )
+                })();
+                if let Err(error) = remote {
+                    // A changed name or CLI state is not proof that the original
+                    // endpoint has stopped. Keep the lease if it is still live.
+                    let gone = ctx
+                        .backend
+                        .sessions(&ctx.key.id, ctx.auth, &ctx.state_file, &self.shutdown)
+                        .is_ok_and(|live| live.iter().all(|s| s.endpoint != endpoint));
+                    if !gone {
+                        return Err(error);
+                    }
+                }
+            }
+            self.release_deploy_lease(ctx.key.mode, endpoint, &run.info.run_id)
+        })
+    }
+
+    pub fn cancel_run(self: &Arc<Self>, id: &str) -> bool {
+        self.cancel_run_snapshot(id, None, None)
+            .is_ok_and(|(cancelled, _)| cancelled)
+    }
+
+    pub(crate) fn cancel_run_snapshot(
+        self: &Arc<Self>,
+        id: &str,
+        mode: Option<BackendMode>,
+        account: Option<&str>,
+    ) -> Result<(bool, Arc<PanelSnapshot>)> {
+        let cleanup = {
+            let mut state = self.state.lock().unwrap();
+            verify_backend_mode(mode, state.settings.backend_mode)?;
+            let found = state
+                .runs
+                .iter()
+                .find(|run| run.info.run_id == id)
+                .map(|r| (r.context.key.clone(), r.info.state.clone()));
+            let Some((run_key, run_state)) = found else {
+                return Ok((false, self.cached_snapshot()));
+            };
+            verify_target_account(mode, account, &run_key)?;
+            if !matches!(run_state.as_str(), "running" | "ready" | "cancel_failed") {
+                return Ok((false, self.cached_snapshot()));
+            }
+            let run = state
+                .runs
+                .make_mut()
+                .iter_mut()
+                .find(|run| run.info.run_id == id)
+                .unwrap();
+            run.info.state = "cancelling".into();
+            run.info.message = "Stopping…".into();
+            run.cancel.cancel();
+            let start_cleanup = !run.worker_active;
+            run.worker_active = true;
+            start_cleanup.then(|| run.clone())
+        };
+        self.publish();
+        let snapshot = self.cached_snapshot();
+        if let Some(run) = cleanup {
+            let coord = self.clone();
+            if let Err(error) = thread::Builder::new()
+                .name("colab-cancel-run".into())
+                .spawn(move || {
+                    let result = coord.cleanup_run(&run, true);
+                    coord.update_run(&run.info.run_id, |entry| {
+                        entry.worker_active = false;
+                        if entry.info.state == "stopped" {
+                            return;
+                        }
+                        match result {
+                            Ok(()) => {
+                                entry.info.state = "cancelled".into();
+                                entry.info.message = "Cancelled".into();
+                                entry.pinned = None;
+                            }
+                            Err(error) => {
+                                entry.info.state = "cancel_failed".into();
+                                entry.info.message = error.message;
+                            }
+                        }
+                    });
+                })
+            {
+                self.update_run(id, |entry| {
+                    entry.worker_active = false;
+                    if entry.info.state != "stopped" {
+                        entry.info.state = "cancel_failed".into();
+                        entry.info.message = format!("Cleanup worker could not start. {error}");
+                    }
+                });
+                return Ok((true, self.cached_snapshot()));
+            }
+        }
+        Ok((true, snapshot))
+    }
+}

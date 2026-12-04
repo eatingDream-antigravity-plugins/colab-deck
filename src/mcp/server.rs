@@ -1,6 +1,11 @@
 //! JSON-RPC MCP session negotiation and bounded stdio dispatch.
 
 use crate::error::Error;
+use crate::kit::mcp_protocol::{
+    negotiate_protocol_version, read_bounded_frame, BoundedFrame, INTERNAL_ERROR, INVALID_PARAMS,
+    INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, UI_EXTENSION,
+};
+pub use crate::kit::mcp_protocol::{LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::mcp::coordinator::{AccountContext, ColabCoordinator};
 use crate::mcp::tools::{
     call_tool_json, err_from, list_resources_json, list_tools_json, pin_tool_context,
@@ -10,18 +15,15 @@ use crate::mcp::tools::{
 use crate::util::redact_secrets;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
-    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-pub const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
-const UI_EXTENSION: &str = "io.modelcontextprotocol/ui";
 const MAX_BATCH_ITEMS: usize = 64;
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DEFERRED_RESPONSES: usize = 4 * MAX_BATCH_ITEMS;
 
@@ -58,7 +60,7 @@ fn error(id: &Value, code: i64, message: &str) -> Value {
 }
 
 fn invalid_request() -> Value {
-    error(&Value::Null, -32600, "Invalid Request")
+    error(&Value::Null, INVALID_REQUEST, "Invalid Request")
 }
 
 impl Connection {
@@ -149,11 +151,7 @@ impl Connection {
                     ui = types.iter().any(|mime| mime == APP_MIME);
                 }
             }
-            let negotiated = SUPPORTED_PROTOCOL_VERSIONS
-                .iter()
-                .copied()
-                .find(|v| *v == requested)
-                .unwrap_or(LATEST_PROTOCOL_VERSION);
+            let negotiated = negotiate_protocol_version(Some(requested));
             self.protocol = Some(negotiated);
             self.ui = ui;
             let mut capabilities = json!({
@@ -178,7 +176,7 @@ impl Connection {
             method,
             "tools/list" | "tools/call" | "resources/list" | "resources/read" | "prompts/list"
         ) {
-            return Dispatch::Reply(error(id, -32601, "Method not found"));
+            return Dispatch::Reply(error(id, METHOD_NOT_FOUND, "Method not found"));
         }
         if !self.initialized {
             return Dispatch::Reply(error(id, -32000, "Connection is not initialized"));
@@ -186,19 +184,25 @@ impl Connection {
         if method == "tools/call" {
             let name = params["name"].as_str().unwrap_or_default();
             if !tool_allowed(name, self.ui) {
-                return Dispatch::Reply(error(id, -32602, "Unknown or unavailable tool"));
+                return Dispatch::Reply(error(id, INVALID_PARAMS, "Unknown or unavailable tool"));
             }
             if let Some(args) = params.get("arguments") {
                 if let Err(detail) = validate_arguments(name, args) {
-                    return Dispatch::Reply(error(id, -32602, &detail));
+                    return Dispatch::Reply(error(id, INVALID_PARAMS, &detail));
                 }
             } else if let Err(detail) = validate_arguments(name, &json!({})) {
-                return Dispatch::Reply(error(id, -32602, &detail));
+                return Dispatch::Reply(error(id, INVALID_PARAMS, &detail));
             }
         }
         if method == "resources/read" {
             match params["uri"].as_str() {
-                None => return Dispatch::Reply(error(id, -32602, "resources/read requires a URI")),
+                None => {
+                    return Dispatch::Reply(error(
+                        id,
+                        INVALID_PARAMS,
+                        "resources/read requires a URI",
+                    ))
+                }
                 Some(uri) if uri != APP_URI => {
                     return Dispatch::Reply(error(id, -32002, "Resource not found"))
                 }
@@ -271,7 +275,7 @@ impl Request {
                     self.entered,
                 ) {
                     Ok(result) => result,
-                    Err(message) => return error(&self.id, -32603, &message),
+                    Err(message) => return error(&self.id, INTERNAL_ERROR, &message),
                 }
             }
             "prompts/list" => json!({ "prompts": [] }),
@@ -586,7 +590,6 @@ where
     R: BufRead + Send + 'static,
     W: Write + Send + 'static,
 {
-    const MAX_FRAME: u64 = 4 * 1024 * 1024;
     let html = Arc::new(html);
     let (response_tx, response_rx) = mpsc::sync_channel::<Vec<u8>>(32);
     let deferred = Arc::new(Mutex::new(DeferredResponses::default()));
@@ -641,26 +644,20 @@ where
         thread::Builder::new()
             .name("colab-stdin".into())
             .spawn(move || -> io::Result<()> {
+                let mut scratch = Vec::with_capacity(4096);
                 loop {
-                    let mut line = Vec::new();
-                    let read = input
-                        .by_ref()
-                        .take(MAX_FRAME + 1)
-                        .read_until(b'\n', &mut line)?;
-                    if read == 0 {
-                        return Ok(());
-                    }
-                    if read as u64 > MAX_FRAME {
-                        // Discard the remainder of this frame without allocating it.
-                        if line.last() != Some(&b'\n') {
-                            input.skip_until(b'\n')?;
+                    let line = match read_bounded_frame(&mut input, MAX_FRAME_BYTES, &mut scratch) {
+                        Ok(BoundedFrame::Eof) => return Ok(()),
+                        Ok(BoundedFrame::TooLarge) => vec![b'!'],
+                        Ok(BoundedFrame::Line(text)) => {
+                            if text.bytes().all(|b| b.is_ascii_whitespace()) {
+                                continue;
+                            }
+                            text.into_bytes()
                         }
-                        line.clear();
-                        line.push(b'!');
-                    }
-                    if line.iter().all(u8::is_ascii_whitespace) {
-                        continue;
-                    }
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => vec![b'!'],
+                        Err(e) => return Err(e),
+                    };
                     if messages.send((line, Instant::now())).is_err() {
                         return Ok(());
                     }
@@ -675,7 +672,10 @@ where
         match next.recv_timeout(Duration::from_millis(50)) {
             Ok((bytes, entered)) => match serde_json::from_slice(&bytes) {
                 Ok(msg) => dispatch(msg, entered, &mut conn, &coord, &html, &queues, &sink),
-                Err(_) => sink(encode(&error(&Value::Null, -32700, "Parse error")), false),
+                Err(_) => sink(
+                    encode(&error(&Value::Null, PARSE_ERROR, "Parse error")),
+                    false,
+                ),
             },
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,

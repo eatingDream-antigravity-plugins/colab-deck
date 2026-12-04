@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Shared Panel QA Gate enforcing Lucid Indigo theme tokens, CSP/size bounds, and i18n parity.
+// Shared Panel QA Gate enforcing Lucid Indigo tokens, CSP/size bounds,
+// single-flight RPC serialization, and i18n parity via a single-pass scanner pipeline.
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -10,7 +11,6 @@ import vm from "node:vm";
 export const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 export const WARN_BYTES = 5 * 1024 * 1024;
 export const HARD_MAX_BYTES = 10 * 1024 * 1024;
-
 export const DARK_BG_HEX = "#0B0D12";
 export const LIGHT_BG_HEX = "#F8FAFD";
 export const DARK_ACCENT_HEX = "#6895FF";
@@ -18,15 +18,14 @@ export const LIGHT_ACCENT_HEX = "#2952CC";
 export const DARK_OK_HEX = "#34D399";
 export const LIGHT_OK_HEX = "#059669";
 
-const CJK_CHAR_RE = /[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF\u3000-\u303F\uFF00-\uFFEF]/g;
-const PLACEHOLDER_RE = /\{([a-zA-Z0-9_.-]+)\}/g;
-
 export const FAMILY_TOKENS = Object.freeze([
-  "--bg", "--s1", "--s2", "--s3", "--s0",
-  "--t1", "--t2", "--t3",
-  "--ln", "--l2", "--ls", "--sh",
-  "--ac", "--ah", "--as", "--ab", "--cb", "--ct",
-  "--ok", "--wn", "--er", "--in",
+  "--bg", "--s1", "--s2", "--s3", "--s0", "--t1", "--t2", "--t3",
+  "--ln", "--l2", "--ls", "--sh", "--ac", "--ah", "--as", "--ab",
+  "--cb", "--ct", "--ok", "--wn", "--er", "--in",
+] as const);
+
+export const DEFAULT_RPC_METHODS = Object.freeze([
+  "callTool", "callServerTool", "callServerToolWithMetrics",
 ] as const);
 
 export interface PanelGuardOptions {
@@ -38,54 +37,51 @@ export interface PanelGuardOptions {
   allowEmptyAppRoot?: boolean;
   forbidParallelRpcBursts?: boolean;
 }
-
 export interface PanelGuardResult {
   ok: boolean;
   bytes: number;
   warnings: string[];
   errors: string[];
 }
-
 export interface RpcBurstViolation {
   line: number;
   combinator: "Promise.all" | "Promise.allSettled";
   method: string;
   snippet: string;
 }
-
 export interface RpcSerializationOptions {
   fileName?: string;
   methods?: Iterable<string>;
 }
-
 export interface RpcSerializationResult {
   ok: boolean;
   violations: RpcBurstViolation[];
   errors: string[];
 }
-
 export type I18nMap = ReadonlyMap<string, unknown> | Record<string, unknown>;
-
 export interface I18nCheckResult {
   ok: boolean;
   checkedKeys: number;
   warnings: string[];
   errors: string[];
 }
+export interface EnNoCjkOptions { allowKeys?: Iterable<string>; }
 
-export interface EnNoCjkOptions {
-  allowKeys?: Iterable<string>;
-}
+const CJK_RE = /[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF\u3000-\u303F\uFF00-\uFFEF]/g;
+const PLACEHOLDER_RE = /\{([a-zA-Z0-9_.-]+)\}/g;
+const SVG_NS_LOWER = "http://www.w3.org/2000/svg";
+const HOST_BG_VAR_RE = /\bbackground(?:-color)?\s*:\s*[^"';>{}]*var\(\s*--color-background-primary\b/i;
+const INNER_OUTER_HINT = /(?:inner|outer)html/i;
+const INNER_OUTER_ASSIGN =
+  /(?:\.(?:innerHTML|outerHTML)|\[\s*["'`](?:innerHTML|outerHTML)["'`]\s*\])\s*\+?=/i;
+const HTML_SINK_NAMES = "insertAdjacentHTML|write|writeln|createContextualFragment|parseFromString";
+const HTML_SINK_HINT = /(?:insertadjacenthtml|createcontextualfragment|parsefromstring|\bwriteln?\b)/i;
+const HTML_SINK_CALL = new RegExp(
+  `(?:\\.(?:${HTML_SINK_NAMES})|\\[\\s*["'\`](?:${HTML_SINK_NAMES})["'\`]\\s*\\])\\s*\\(`,
+  "i"
+);
 
-function extractAllCssBlocks(css: string, selectorRegex: RegExp): string | null {
-  const blocks: string[] = [];
-  for (const m of css.matchAll(selectorRegex)) {
-    if (m[1]) blocks.push(m[1]);
-  }
-  return blocks.length > 0 ? blocks.join("\n") : null;
-}
-
-function redactUrlForLog(rawUrl: string): string {
+function redactUrl(rawUrl: string): string {
   try {
     const u = new URL(rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl);
     return `${u.protocol}//${u.host}${u.pathname}`;
@@ -94,56 +90,15 @@ function redactUrlForLog(rawUrl: string): string {
   }
 }
 
-function extractAppRootSubtreeBeforeScript(htmlNoComments: string): string | null {
-  const bodyMatch = htmlNoComments.match(/<body\b[^>]*>([\s\S]*?)(?:<script\b|<\/body>)/i);
-  if (!bodyMatch) return null;
-  const preScript = bodyMatch[1];
-  const appOpenMatch = /<div\b[^>]*(?:^|\s)id\s*=\s*(?:["']app["']|app(?=[\s/>]))[^>]*>/i.exec(
-    preScript
-  );
-  if (!appOpenMatch || appOpenMatch[0].endsWith("/>")) return null;
-
-  const rest = preScript.slice(appOpenMatch.index);
-  const tagRe = /<div\b[^>]*>|<\s*\/\s*div\s*>/gi;
-  let depth = 0;
-  let m: RegExpExecArray | null;
-  while ((m = tagRe.exec(rest)) !== null) {
-    const tok = m[0];
-    if (tok.startsWith("</") || /^<\s*\//.test(tok)) {
-      depth -= 1;
-      if (depth === 0) {
-        return rest.slice(0, m.index + tok.length);
-      }
-    } else if (!tok.endsWith("/>")) {
-      depth += 1;
-    }
-  }
-  return depth > 0 ? rest : null;
-}
-
-function hasBootFrameInAppRoot(htmlNoComments: string): boolean {
-  const appSubtree = extractAppRootSubtreeBeforeScript(htmlNoComments);
-  if (!appSubtree) return false;
-  const openTagMatch = appSubtree.match(/^<div\b[^>]*>/i);
-  const inner = openTagMatch
-    ? appSubtree.slice(openTagMatch[0].length).replace(/<\s*\/\s*div\s*>\s*$/i, "")
-    : "";
-  if (inner.trim().length === 0) return false;
-  for (const tagMatch of appSubtree.matchAll(/<[a-z0-9-]+\b[^>]*>/gi)) {
-    const classMatch = tagMatch[0].match(
-      /(?:^|\s)class\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i
-    );
-    if (!classMatch) continue;
-    const rawClasses = classMatch[1] ?? classMatch[2] ?? classMatch[3] ?? "";
-    if (rawClasses.split(/\s+/).includes("boot-frame")) return true;
-  }
-  return false;
+function extractAttr(tag: string, name: string): string | null {
+  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, "i");
+  const m = re.exec(tag);
+  return m ? (m[1] ?? m[2] ?? m[3] ?? "") : null;
 }
 
 function validateInlineScriptSyntax(jsBody: string, isModule: boolean): string | null {
   if (!isModule) {
     try {
-      // Parse-only top-level script validation without executing the script body.
       new vm.Script(jsBody);
       return null;
     } catch (err) {
@@ -158,39 +113,362 @@ function validateInlineScriptSyntax(jsBody: string, isModule: boolean): string |
     });
     return null;
   } catch (err) {
-    const execErr = err as { stderr?: Buffer | string; message?: string };
-    const detail = String(execErr.stderr || execErr.message || err).trim();
-    const lines = detail.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const syntaxLine = lines.find((l) => /^SyntaxError:/i.test(l));
-    return syntaxLine ?? lines[0] ?? "Invalid ES module syntax";
+    const e = err as { stderr?: Buffer | string; message?: string };
+    const lines = String(e.stderr || e.message || err)
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    return lines.find((l) => /^SyntaxError:/i.test(l)) ?? lines[0] ?? "Invalid ES module syntax";
   }
 }
 
-function extractAttrValue(tag: string, attrName: string): string | null {
-  const re = new RegExp(
-    `(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`,
-    "i"
-  );
-  const m = tag.match(re);
-  if (!m) return null;
-  return m[1] ?? m[2] ?? m[3] ?? "";
+interface HtmlScan {
+  htmlTag: string;
+  bodyTag: string;
+  hasHeadCsp: boolean;
+  metaSchemes: string[];
+  styles: string[];
+  scripts: Array<{ openTag: string; body: string }>;
+  unclosedTags: string[];
+  hasBootFrame: boolean;
+  hasPrefersColorScheme: boolean;
+  hasBunCss: boolean;
 }
 
-function extractUncommentedScripts(html: string): string[] {
-  const scripts: string[] = [];
-  const tokenRe = /<!--[\s\S]*?-->|<style\b[^>]*>[\s\S]*?<\/style>|<script\b[^>]*>[\s\S]*?<\/script>/gi;
-  for (const m of html.matchAll(tokenRe)) {
-    if (/^<script\b/i.test(m[0])) {
-      scripts.push(m[0]);
+const isAsciiAlpha = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+
+function findTagEnd(html: string, start: number): number {
+  let quote = 0;
+  for (let i = start; i < html.length; i += 1) {
+    const c = html.charCodeAt(i);
+    if (quote !== 0) {
+      if (c === quote) quote = 0;
+    } else if (c === 34 || c === 39) quote = c;
+    else if (c === 62) return i;
+  }
+  return -1;
+}
+
+function scanHtml(html: string): HtmlScan {
+  const res: HtmlScan = {
+    htmlTag: "",
+    bodyTag: "",
+    hasHeadCsp: false,
+    metaSchemes: [],
+    styles: [],
+    scripts: [],
+    unclosedTags: [],
+    hasBootFrame: false,
+    hasPrefersColorScheme: false,
+    hasBunCss: false,
+  };
+  let pos = 0;
+  let inHead = false;
+  let inBody = false;
+  let beforeScript = true;
+  let appDepth = 0;
+  let sawBoot = false;
+  let appInner = false;
+
+  const checkText = (chunk: string): void => {
+    if (!chunk) return;
+    if (!res.hasPrefersColorScheme && /prefers-color-scheme/i.test(chunk)) {
+      res.hasPrefersColorScheme = true;
+    }
+    if (!res.hasBunCss && /--buncss-/i.test(chunk)) res.hasBunCss = true;
+  };
+  const hasBootClass = (tag: string): boolean => {
+    const cls = extractAttr(tag, "class");
+    return Boolean(cls && cls.split(/\s+/).includes("boot-frame"));
+  };
+
+  while (pos < html.length) {
+    const lt = html.indexOf("<", pos);
+    if (lt === -1) {
+      const tail = html.slice(pos);
+      if (appDepth > 0 && tail.trim().length > 0) appInner = true;
+      checkText(tail);
+      break;
+    }
+    if (lt > pos) {
+      const text = html.slice(pos, lt);
+      if (appDepth > 0 && text.trim().length > 0) appInner = true;
+      checkText(text);
+    }
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4);
+      pos = end === -1 ? html.length : end + 3;
+      continue;
+    }
+    const nextC = lt + 1 < html.length ? html.charCodeAt(lt + 1) : 0;
+    if (nextC === 33 || nextC === 63) {
+      // Declaration (<!DOCTYPE ...>) or processing instruction (<?...?>): scan to '>' directly.
+      const gt = html.indexOf(">", lt + 2);
+      if (gt === -1) {
+        checkText(html.slice(lt));
+        break;
+      }
+      checkText(html.slice(lt, gt + 1));
+      pos = gt + 1;
+      continue;
+    }
+    const isMarkupOpen =
+      isAsciiAlpha(nextC) ||
+      (nextC === 47 && lt + 2 < html.length && isAsciiAlpha(html.charCodeAt(lt + 2)));
+    if (!isMarkupOpen) {
+      // Bare '<' in text (e.g. "RTT < 5ms" or "1 < 2") per WHATWG HTML5 §13.2.5.6.
+      if (appDepth > 0) appInner = true;
+      pos = lt + 1;
+      continue;
+    }
+    const gt = findTagEnd(html, lt + 1);
+    if (gt === -1) {
+      checkText(html.slice(lt));
+      break;
+    }
+    const tag = html.slice(lt, gt + 1);
+    checkText(tag);
+    pos = gt + 1;
+
+    const nm = /^<(\/?)([a-z][a-z0-9-]*)/i.exec(tag);
+    if (!nm) continue;
+    const isClose = nm[1] === "/";
+    const name = nm[2].toLowerCase();
+    const selfClose = tag.endsWith("/>");
+
+    if ((name === "script" || name === "style") && !isClose) {
+      if (name === "script") {
+        beforeScript = false;
+        appDepth = 0;
+      }
+      const closeRe = name === "script" ? /<\/script\s*>/gi : /<\/style\s*>/gi;
+      closeRe.lastIndex = pos;
+      const cm = closeRe.exec(html);
+      if (cm) {
+        const body = html.slice(pos, cm.index);
+        checkText(body);
+        if (name === "script") res.scripts.push({ openTag: tag, body });
+        else res.styles.push(body);
+        pos = cm.index + cm[0].length;
+      } else {
+        const body = html.slice(pos);
+        checkText(body);
+        if (name === "script") res.scripts.push({ openTag: tag, body });
+        else res.styles.push(body);
+        res.unclosedTags.push(name);
+        pos = html.length;
+      }
+      continue;
+    }
+
+    if (name === "html" && !isClose && !res.htmlTag) res.htmlTag = tag;
+    else if (name === "head") inHead = !isClose;
+    else if (name === "body") {
+      if (!isClose) {
+        inHead = false;
+        if (!res.bodyTag) res.bodyTag = tag;
+      }
+      inBody = !isClose;
+      if (isClose) appDepth = 0;
+    } else if (name === "meta" && !isClose) {
+      if (inHead && !res.hasHeadCsp) {
+        const he = extractAttr(tag, "http-equiv");
+        const ct = he?.toLowerCase() === "content-security-policy" ? extractAttr(tag, "content") : null;
+        if (ct && /(?:^|;)\s*default-src\s+'none'\s*(?:;|$)/i.test(ct)) res.hasHeadCsp = true;
+      }
+      if (extractAttr(tag, "name")?.toLowerCase() === "color-scheme") {
+        const ct = extractAttr(tag, "content");
+        if (ct !== null) res.metaSchemes.push(ct.toLowerCase());
+      }
+    }
+
+    if (inBody && beforeScript) {
+      if (appDepth > 0) {
+        if (isClose && name === "div") {
+          if (--appDepth === 0 && sawBoot && appInner) res.hasBootFrame = true;
+        } else if (!isClose) {
+          appInner = true;
+          if (name === "div" && !selfClose) appDepth += 1;
+          if (hasBootClass(tag)) sawBoot = true;
+        }
+      } else if (!isClose && name === "div" && !selfClose && extractAttr(tag, "id")?.toLowerCase() === "app") {
+        appDepth = 1;
+        appInner = false;
+        sawBoot = hasBootClass(tag);
+      }
     }
   }
-  return scripts;
+  if (appDepth > 0 && sawBoot && appInner) res.hasBootFrame = true;
+  return res;
 }
 
-/**
- * Evaluates all Lucid Indigo panel invariants against a compiled self-contained HTML string.
- * Returns `{ ok, bytes, warnings, errors }`.
- */
+function stripLeadingCssStatements(raw: string): string {
+  if (!raw.includes(";")) return raw;
+  let quote = 0;
+  let paren = 0;
+  let bracket = 0;
+  let lastSemi = -1;
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw.charCodeAt(i);
+    if (quote !== 0) {
+      if (c === 92) i += 1;
+      else if (c === quote) quote = 0;
+    } else if (c === 34 || c === 39) quote = c;
+    else if (c === 40) paren += 1;
+    else if (c === 41 && paren > 0) paren -= 1;
+    else if (c === 91) bracket += 1;
+    else if (c === 93 && bracket > 0) bracket -= 1;
+    else if (c === 59 && paren === 0 && bracket === 0) lastSemi = i;
+  }
+  return lastSemi === -1 ? raw : raw.slice(lastSemi + 1);
+}
+
+function analyzeCss(styles: readonly string[], errors: string[]): boolean {
+  const css = styles.join("\n").replace(/\/\*[\s\S]*?\*\//g, "");
+  let hostBg = false;
+  let hasDark = false;
+  let hasLight = false;
+  const darkVars = new Map<string, string>();
+  const lightVars = new Map<string, string>();
+
+  const collect = (body: string, map: Map<string, string>): void => {
+    for (const part of body.split(";")) {
+      const idx = part.indexOf(":");
+      if (idx === -1) continue;
+      const k = part.slice(0, idx).trim().toLowerCase();
+      if (k.startsWith("--")) map.set(k, part.slice(idx + 1).trim());
+    }
+  };
+
+  const scanBlocks = (src: string, allowRootTokens: boolean): void => {
+    for (let i = 0; i < src.length; ) {
+      const open = src.indexOf("{", i);
+      if (open === -1) break;
+      const header = stripLeadingCssStatements(src.slice(i, open)).trim();
+      let depth = 1;
+      let j = open + 1;
+      while (j < src.length && depth > 0) {
+        const c = src.charCodeAt(j++);
+        if (c === 123) depth += 1;
+        else if (c === 125) depth -= 1;
+      }
+      const bodyEnd = depth === 0 ? j - 1 : j;
+      const body = src.slice(open + 1, bodyEnd);
+      const block = `${header} {${body}${depth === 0 ? "}" : ""}`;
+      i = j;
+
+      if (/^@(?:-webkit-)?keyframes\b/i.test(header)) {
+        if (/opacity\s*:\s*(?:0(?:\.0+)?|\.0+)%?(?:\s*!important)?(?:\s*[;}]|$)/i.test(body)) {
+          errors.push(`forbidden opacity:0 in @keyframes: ${block.trim().slice(0, 80)}`);
+        }
+        continue;
+      }
+      if (header.startsWith("@")) {
+        if (body.includes("{")) {
+          scanBlocks(body, allowRootTokens && /^@layer\b/i.test(header));
+        }
+        continue;
+      }
+      if (!hostBg && /(?:\b(?:html|body)\b|:root\b)/i.test(header) && HOST_BG_VAR_RE.test(body)) {
+        hostBg = true;
+      }
+      if (allowRootTokens) {
+        if (/^:root$/i.test(header)) {
+          hasDark = true;
+          collect(body, darkVars);
+        } else if (/^:root\s*\[\s*data-theme\s*=\s*["']?light["']?\s*\]$/i.test(header)) {
+          hasLight = true;
+          collect(body, lightVars);
+        }
+      }
+    }
+  };
+
+  scanBlocks(css, true);
+
+  if (!hasDark) errors.push("missing dark :root token block");
+  if (!hasLight) errors.push('missing light :root[data-theme="light"] token block');
+  if (hasDark && hasLight) {
+    for (const tok of FAMILY_TOKENS) {
+      if (!darkVars.has(tok)) errors.push(`missing dark family token: ${tok}`);
+      if (!lightVars.has(tok)) errors.push(`missing light family token: ${tok}`);
+    }
+    const anchors: ReadonlyArray<[Map<string, string>, string, string, string, boolean]> = [
+      [darkVars, "--bg", DARK_BG_HEX, "dark theme", true],
+      [darkVars, "--ac", DARK_ACCENT_HEX, "dark theme", false],
+      [darkVars, "--ok", DARK_OK_HEX, "dark theme", false],
+      [lightVars, "--bg", LIGHT_BG_HEX, "light theme", true],
+      [lightVars, "--ac", LIGHT_ACCENT_HEX, "light theme", false],
+      [lightVars, "--ok", LIGHT_OK_HEX, "light theme", false],
+    ];
+    for (const [map, tok, hex, label, allowVar] of anchors) {
+      const re = new RegExp(allowVar ? `^(?:var\\([^,)]+,\\s*)?${hex}\\b` : `^${hex}\\b`, "i");
+      if (!re.test(map.get(tok) ?? "")) errors.push(`${label} ${tok} must be ${hex}`);
+    }
+  }
+  if (!/prefers-reduced-motion\s*:\s*reduce/i.test(css)) {
+    errors.push("missing @media (prefers-reduced-motion: reduce) rule");
+  }
+  return hostBg;
+}
+
+function checkUrlsAndSinks(html: string, errors: string[]): void {
+  let flags = 0; // bitmask: 1=ext, 2=attr, 4=css, 8=import, 16=quoted
+  for (let pos = 0; (pos = html.indexOf("//", pos)) !== -1; pos += 2) {
+    const before = html.slice(Math.max(0, pos - 64), pos);
+    const scheme = /(?:https?|wss?):$/i.exec(before);
+    if (scheme) {
+      const rest = /^[^"'\s<>)]+/.exec(html.slice(pos));
+      if (rest) {
+        const full = `${scheme[0]}${rest[0]}`;
+        if (full.toLowerCase() !== SVG_NS_LOWER && !(flags & 1)) {
+          flags |= 1;
+          errors.push(`forbidden external URL detected: ${redactUrl(full)}`);
+        }
+      }
+      continue;
+    }
+    const tail = html.slice(pos, Math.min(html.length, pos + 2048));
+    if (!(flags & 2) && /\b(?:src|href|action|poster|data)\s*=\s*["']?$/i.test(before)) {
+      const u = /^\/\/[^"'\s<>`]+/.exec(tail);
+      if (u) {
+        flags |= 2;
+        errors.push(`forbidden protocol-relative URL detected: ${redactUrl(u[0])}`);
+      }
+    } else if (!(flags & 4) && /\burl\(\s*["']?$/i.test(before)) {
+      const u = /^\/\/[^"'\s)]+/.exec(tail);
+      if (u) {
+        flags |= 4;
+        errors.push(`forbidden protocol-relative CSS url() detected: ${redactUrl(u[0])}`);
+      }
+    } else if (!(flags & 8) && /@import\s+["']$/i.test(before)) {
+      const u = /^\/\/[^"'\s]+/.exec(tail);
+      if (u) {
+        flags |= 8;
+        errors.push(`forbidden protocol-relative @import detected: ${redactUrl(u[0])}`);
+      }
+    } else if (!(flags & 16) && /["']$/.test(before)) {
+      const q = before[before.length - 1];
+      const pat = new RegExp(`^(\\/\\/[a-z0-9-]+(?:\\.[a-z0-9-]+)+(?::\\d+)?(?:\\/[^"'\\s<>]*)?)${q}`, "i");
+      const u = pat.exec(tail);
+      if (u) {
+        flags |= 16;
+        errors.push(`forbidden protocol-relative URL string detected: ${redactUrl(u[1])}`);
+      }
+    }
+  }
+  if (INNER_OUTER_HINT.test(html) && INNER_OUTER_ASSIGN.test(html)) {
+    errors.push("forbidden innerHTML/outerHTML assignment detected");
+  }
+  if (HTML_SINK_HINT.test(html) && HTML_SINK_CALL.test(html)) {
+    errors.push(
+      "forbidden HTML string injection sink detected " +
+        "(insertAdjacentHTML/document.write/createContextualFragment/parseFromString)"
+    );
+  }
+}
+
 export function checkPanelInvariants(
   html: string,
   options: PanelGuardOptions = {}
@@ -199,805 +477,552 @@ export function checkPanelInvariants(
   const hardMaxBytes = options.hardMaxBytes ?? HARD_MAX_BYTES;
   const warnBytes = options.warnBytes ?? WARN_BYTES;
   const bootPlaceholder = options.bootPlaceholder ?? null;
-  const skipJsParse = options.skipJsParse === true;
-  const allowEmptyAppRoot = options.allowEmptyAppRoot === true;
-  const forbidParallelRpcBursts = options.forbidParallelRpcBursts === true;
-
   const errors: string[] = [];
   const warnings: string[] = [];
 
   if (typeof html !== "string" || html.length === 0) {
     return { ok: false, bytes: 0, warnings, errors: ["panel HTML must be a non-empty string"] };
   }
-
   const bytes = Buffer.byteLength(html, "utf8");
-  if (bytes > hardMaxBytes) {
-    errors.push(`hard size gate exceeded: ${bytes} B > ${hardMaxBytes} B`);
-  } else if (bytes > maxBytes) {
-    errors.push(`size budget exceeded: ${bytes} B > ${maxBytes} B`);
-  }
-  if (bytes > warnBytes) {
-    warnings.push(`panel size warning: ${bytes} B > ${warnBytes} B`);
-  }
+  if (bytes > hardMaxBytes) errors.push(`hard size gate exceeded: ${bytes} B > ${hardMaxBytes} B`);
+  else if (bytes > maxBytes) errors.push(`size budget exceeded: ${bytes} B > ${maxBytes} B`);
+  if (bytes > warnBytes) warnings.push(`panel size warning: ${bytes} B > ${warnBytes} B`);
 
-  // Strip HTML comments before structural tag scanning so commented-out <meta>/<style>/<script> cannot spoof checks.
-  const htmlNoComments = html.replace(/<!--[\s\S]*?-->/g, "");
+  const scan = scanHtml(html);
+  if (!scan.hasHeadCsp) errors.push("missing <head> CSP meta directive: default-src 'none'");
+  checkUrlsAndSinks(html, errors);
 
-  // CSP must be declared inside <head> via <meta http-equiv="Content-Security-Policy" ...>
-  const headMatch = htmlNoComments.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
-  const headHtml = headMatch ? headMatch[1] : "";
-  const cspMetaTags =
-    headHtml.match(/<meta\b[^>]*http-equiv\s*=\s*(?:["']content-security-policy["']|content-security-policy(?=[\s/>]))[^>]*>/gi) ||
-    [];
-  const hasValidCsp = cspMetaTags.some((tag) => {
-    const cm = tag.match(/\bcontent\s*=\s*(["'])([\s\S]*?)\1/i);
-    if (!cm) return false;
-    return /(?:^|;)\s*default-src\s+'none'\s*(?:;|$)/i.test(cm[2]);
-  });
-  if (!hasValidCsp) {
-    errors.push("missing <head> CSP meta directive: default-src 'none'");
-  }
-
-  // Zero external URLs (allow standard XML SVG namespace only; redact query/userinfo in errors)
-  const strippedSvgNs = html.replace(/http:\/\/www\.w3\.org\/2000\/svg/gi, "");
-  const extUrl = strippedSvgNs.match(/(?:https?|wss?):\/\/[^"'\s<>)]+/i);
-  if (extUrl) {
-    errors.push(`forbidden external URL detected: ${redactUrlForLog(extUrl[0])}`);
-  }
-  const protoRelAttr = strippedSvgNs.match(
-    /\b(?:src|href|action|poster|data)\s*=\s*(?:["'](\/\/[^"'\s<>]+)["']|(\/\/[^\s"'<>`]+))/i
-  );
-  if (protoRelAttr) {
-    errors.push(`forbidden protocol-relative URL detected: ${redactUrlForLog(protoRelAttr[1] || protoRelAttr[2])}`);
-  }
-  const protoRelCssUrl = strippedSvgNs.match(/\burl\(\s*["']?(\/\/[^"'\s)]+)/i);
-  if (protoRelCssUrl) {
-    errors.push(`forbidden protocol-relative CSS url() detected: ${redactUrlForLog(protoRelCssUrl[1])}`);
-  }
-  const protoRelImport = strippedSvgNs.match(/@import\s+["'](\/\/[^"'\s]+)["']/i);
-  if (protoRelImport) {
-    errors.push(`forbidden protocol-relative @import detected: ${redactUrlForLog(protoRelImport[1])}`);
-  }
-  const protoRelQuotedHost = strippedSvgNs.match(
-    /["'](\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/[^"'\s<>]*)?)["']/i
-  );
-  if (protoRelQuotedHost) {
-    errors.push(`forbidden protocol-relative URL string detected: ${redactUrlForLog(protoRelQuotedHost[1])}`);
-  }
-
-  // Byte-0 Frame-0 SSR root locks: canonical Dark (#0B0D12) OR canonical Light (data-theme="light" + #F8FAFD)
-  const htmlTag = htmlNoComments.match(/<html\b[^>]*>/i)?.[0] || "";
-  const bodyTag = htmlNoComments.match(/<body\b[^>]*>/i)?.[0] || "";
-  const htmlDataThemeRaw = extractAttrValue(htmlTag, "data-theme");
-  const htmlDataTheme = htmlDataThemeRaw;
-  const htmlStyle = extractAttrValue(htmlTag, "style") ?? "";
-  const bodyStyle = extractAttrValue(bodyTag, "style") ?? "";
-
-  if (htmlDataTheme !== null && htmlDataTheme !== "dark" && htmlDataTheme !== "light") {
-    errors.push(
-      `invalid data-theme="${htmlDataThemeRaw}" on <html>: expected "light" or "dark" (or omit for dark default)`
-    );
-  } else if (htmlDataTheme === "light") {
-    if (
-      !/(?:^|;)\s*background(?:-color)?\s*:\s*#f8fafd(?:\s*!important)?\s*(?:;|$)/i.test(htmlStyle) ||
-      !/(?:^|;)\s*color-scheme\s*:\s*light(?:\s*!important)?\s*(?:;|$)/i.test(htmlStyle)
-    ) {
+  const htmlTheme = extractAttr(scan.htmlTag, "data-theme");
+  const htmlStyle = extractAttr(scan.htmlTag, "style") ?? "";
+  const bodyStyle = extractAttr(scan.bodyTag, "style") ?? "";
+  if (htmlTheme !== null && htmlTheme !== "dark" && htmlTheme !== "light") {
+    errors.push(`invalid data-theme="${htmlTheme}" on <html>: expected "light" or "dark"`);
+  } else {
+    const isLight = htmlTheme === "light";
+    const bgHex = isLight ? LIGHT_BG_HEX : DARK_BG_HEX;
+    const scheme = isLight ? "light" : "dark";
+    const bgRe = new RegExp(`(?:^|;)\\s*background(?:-color)?\\s*:\\s*${bgHex}(?:\\s*!important)?\\s*(?:;|$)`, "i");
+    const csRe = new RegExp(`(?:^|;)\\s*color-scheme\\s*:\\s*${scheme}(?:\\s*!important)?\\s*(?:;|$)`, "i");
+    if (!bgRe.test(htmlStyle) || !csRe.test(htmlStyle)) {
       errors.push(
-        'missing light SSR inline lock on <html data-theme="light"> (background:#F8FAFD;color-scheme:light)'
+        isLight
+          ? 'missing light SSR inline lock on <html data-theme="light"> (background:#F8FAFD;color-scheme:light)'
+          : "missing dark-first inline lock on <html> (background:#0B0D12;color-scheme:dark)"
       );
     }
-    if (
-      !/<meta\b[^>]*\bname=["']color-scheme["'][^>]*\bcontent=["']light["'][^>]*>/i.test(
-        htmlNoComments
-      ) &&
-      !/<meta\b[^>]*\bcontent=["']light["'][^>]*\bname=["']color-scheme["'][^>]*>/i.test(
-        htmlNoComments
-      )
-    ) {
+    if (!scan.metaSchemes.includes(scheme)) {
       errors.push(
-        'missing light-only <meta name="color-scheme" content="light"> for <html data-theme="light">'
+        isLight
+          ? 'missing light-only <meta name="color-scheme" content="light"> for <html data-theme="light">'
+          : 'missing dark-only <meta name="color-scheme" content="dark">'
       );
     }
-    if (
-      !/(?:^|;)\s*background(?:-color)?\s*:\s*#f8fafd(?:\s*!important)?\s*(?:;|$)/i.test(bodyStyle)
-    ) {
-      errors.push('missing light SSR inline lock on <body> (background:#F8FAFD)');
+    if (!bgRe.test(bodyStyle)) {
+      errors.push(
+        isLight
+          ? "missing light SSR inline lock on <body> (background:#F8FAFD)"
+          : "missing dark-first inline lock on <body> (background:#0B0D12)"
+      );
     }
+  }
+
+  for (const tag of scan.unclosedTags) {
+    errors.push(`unclosed <${tag}> tag detected`);
+  }
+  if (scan.hasPrefersColorScheme) errors.push("forbidden prefers-color-scheme query found");
+  if (options.allowEmptyAppRoot !== true && !scan.hasBootFrame) {
+    errors.push(
+      'missing Frame-0 .boot-frame shell inside <div id="app"> before <script> — ' +
+        'render <div class="boot-frame">...</div> inside #app (or pass allowEmptyAppRoot: true)'
+    );
+  }
+  if (scan.hasBunCss) errors.push("forbidden --buncss-* declaration detected");
+
+  let hostBg = HOST_BG_VAR_RE.test(scan.htmlTag) || HOST_BG_VAR_RE.test(scan.bodyTag);
+  if (scan.styles.length === 0) errors.push("missing inline <style> block");
+  else if (analyzeCss(scan.styles, errors)) hostBg = true;
+  if (hostBg) {
+    errors.push(
+      "forbidden --color-background-primary on html/body background — use var(--bg) " +
+        "so host hydration cannot flash #FFFFFF"
+    );
+  }
+
+  if (scan.scripts.length !== 1) {
+    errors.push(`expected exactly 1 inline <script> tag, found ${scan.scripts.length}`);
   } else {
-    if (
-      !/(?:^|;)\s*background(?:-color)?\s*:\s*#0b0d12(?:\s*!important)?\s*(?:;|$)/i.test(htmlStyle) ||
-      !/(?:^|;)\s*color-scheme\s*:\s*dark(?:\s*!important)?\s*(?:;|$)/i.test(htmlStyle)
-    ) {
-      errors.push('missing dark-first inline lock on <html> (background:#0B0D12;color-scheme:dark)');
-    }
-    if (
-      !/<meta\b[^>]*\bname=["']color-scheme["'][^>]*\bcontent=["']dark["'][^>]*>/i.test(
-        htmlNoComments
-      ) &&
-      !/<meta\b[^>]*\bcontent=["']dark["'][^>]*\bname=["']color-scheme["'][^>]*>/i.test(
-        htmlNoComments
-      )
-    ) {
-      errors.push('missing dark-only <meta name="color-scheme" content="dark">');
-    }
-    if (
-      !/(?:^|;)\s*background(?:-color)?\s*:\s*#0b0d12(?:\s*!important)?\s*(?:;|$)/i.test(bodyStyle)
-    ) {
-      errors.push('missing dark-first inline lock on <body> (background:#0B0D12)');
-    }
-  }
-
-  // Zero prefers-color-scheme
-  if (/prefers-color-scheme/i.test(htmlNoComments)) {
-    errors.push("forbidden prefers-color-scheme query found");
-  }
-
-  // Extract all <style> blocks and strip CSS comments once for keyframes & token checks
-  const styleBlocks = [...htmlNoComments.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => m[1]);
-  const combinedCss = styleBlocks.join("\n").replace(/\/\*[\s\S]*?\*\//g, "");
-
-  // Reject host --color-background-primary on html/body/:root canvas (prevents #FFFFFF flash during webview hydration)
-  const hostBgOnCanvas =
-    /\bbackground(?:-color)?\s*:\s*[^"';>]*var\(\s*--color-background-primary\b/i.test(htmlTag) ||
-    /\bbackground(?:-color)?\s*:\s*[^"';>]*var\(\s*--color-background-primary\b/i.test(bodyTag) ||
-    [...combinedCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)].some(
-      ([, sel, decls]) =>
-        /(?:\b(?:html|body)\b|:root\b)/i.test(sel) &&
-        /\bbackground(?:-color)?\s*:\s*[^;{}]*var\(\s*--color-background-primary\b/i.test(decls)
-    );
-  if (hostBgOnCanvas) {
-    errors.push(
-      "forbidden --color-background-primary on html/body background — use var(--bg) so host hydration cannot flash #FFFFFF"
-    );
-  }
-
-  // Require Frame-0 painted .boot-frame shell inside <div id="app"> before <script> unless allowEmptyAppRoot === true
-  if (!allowEmptyAppRoot && !hasBootFrameInAppRoot(htmlNoComments)) {
-    errors.push(
-      'missing Frame-0 .boot-frame shell inside <div id="app"> before <script> — render <div class="boot-frame">...</div> inside #app (or pass allowEmptyAppRoot: true)'
-    );
-  }
-
-  // Zero opacity:0 / 0% / 0 !important inside @keyframes / @-webkit-keyframes
-  const keyframes =
-    combinedCss.match(/@(?:-webkit-)?keyframes\s+[^{]+\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/gi) || [];
-  for (const kf of keyframes) {
-    if (/opacity\s*:\s*(?:0(?:\.0+)?|\.0+)%?(?:\s*!important)?(?:\s*[;}]|$)/i.test(kf)) {
-      errors.push(`forbidden opacity:0 in @keyframes: ${kf.slice(0, 80)}`);
-    }
-  }
-
-  // Zero innerHTML / outerHTML (= or +=, dot or bracket) / insertAdjacentHTML / document.write / createContextualFragment / parseFromString DOM sinks
-  if (/(?:\.(?:innerHTML|outerHTML)|\[\s*["'`](?:innerHTML|outerHTML)["'`]\s*\])\s*\+?=/i.test(html)) {
-    errors.push("forbidden innerHTML/outerHTML assignment detected");
-  }
-  if (
-    /(?:\.(?:insertAdjacentHTML|write|writeln|createContextualFragment|parseFromString)|\[\s*["'`](?:insertAdjacentHTML|write|writeln|createContextualFragment|parseFromString)["'`]\s*\])\s*\(/i.test(
-      html
-    )
-  ) {
-    errors.push(
-      "forbidden HTML string injection sink detected (insertAdjacentHTML/document.write/createContextualFragment/parseFromString)"
-    );
-  }
-
-  // Zero --buncss-* declarations
-  if (/--buncss-/i.test(htmlNoComments)) {
-    errors.push("forbidden --buncss-* declaration detected");
-  }
-
-  // Exactly one inline <script> or <script type="module"> (extracted before stripping HTML comments inside <script>)
-  const scripts = extractUncommentedScripts(html);
-  if (scripts.length !== 1) {
-    errors.push(`expected exactly 1 inline <script> tag, found ${scripts.length}`);
-  } else {
-    const openTag = scripts[0].match(/^<script\b[^>]*>/i)?.[0] || "";
-    if (/\bsrc\s*=/i.test(openTag)) {
-      errors.push("external <script src=...> is forbidden");
-    }
-    const rawType = extractAttrValue(openTag, "type");
-    let isModuleScript = false;
+    const { openTag, body: jsBody } = scan.scripts[0];
+    if (/\bsrc\s*=/i.test(openTag)) errors.push("external <script src=...> is forbidden");
+    const rawType = extractAttr(openTag, "type");
+    let isModule = false;
     if (rawType !== null) {
-      const scriptType = rawType.toLowerCase();
-      if (scriptType === "module") {
-        isModuleScript = true;
-      } else {
-        errors.push(
-          `unsupported <script type="${rawType}">: expected <script> or <script type="module">`
-        );
-      }
+      if (rawType.toLowerCase() === "module") isModule = true;
+      else errors.push(`unsupported <script type="${rawType}">: expected <script> or <script type="module">`);
     }
-    if (bootPlaceholder && !scripts[0].includes(bootPlaceholder)) {
+    if (bootPlaceholder && !openTag.includes(bootPlaceholder) && !jsBody.includes(bootPlaceholder)) {
       errors.push(`missing SSR boot placeholder: ${bootPlaceholder}`);
     }
-    const jsBody = scripts[0].replace(/^<script\b[^>]*>|<\/script>$/gi, "");
-    if (!skipJsParse) {
-      const syntaxErr = validateInlineScriptSyntax(jsBody, isModuleScript);
-      if (syntaxErr) {
-        errors.push(`inline <script> syntax error: ${syntaxErr}`);
-      }
+    if (options.skipJsParse !== true) {
+      const syntaxErr = validateInlineScriptSyntax(jsBody, isModule);
+      if (syntaxErr) errors.push(`inline <script> syntax error: ${syntaxErr}`);
     }
-    if (forbidParallelRpcBursts) {
-      const rpcReport = checkRpcSerialization(jsBody, { fileName: "inline <script>" });
-      for (const err of rpcReport.errors) errors.push(err);
+    if (options.forbidParallelRpcBursts === true) {
+      for (const err of checkRpcSerialization(jsBody, { fileName: "inline <script>" }).errors) {
+        errors.push(err);
+      }
     }
   }
-
-  // All Lucid Indigo family tokens in BOTH dark (:root) and light (:root[data-theme="light"]) + canonical anchor values
-  if (styleBlocks.length === 0) {
-    errors.push("missing inline <style> block");
-  } else {
-    const darkBlock = extractAllCssBlocks(combinedCss, /:root\s*\{([^}]+)\}/gi);
-    const lightBlock = extractAllCssBlocks(
-      combinedCss,
-      /:root\s*\[\s*data-theme\s*=\s*["']?light["']?\s*\]\s*\{([^}]+)\}/gi
-    );
-
-    if (!darkBlock) {
-      errors.push("missing dark :root token block");
-    }
-    if (!lightBlock) {
-      errors.push('missing light :root[data-theme="light"] token block');
-    }
-    if (darkBlock && lightBlock) {
-      for (const tok of FAMILY_TOKENS) {
-        const tokRe = new RegExp(`${tok}\\s*:`, "i");
-        if (!tokRe.test(darkBlock)) errors.push(`missing dark family token: ${tok}`);
-        if (!tokRe.test(lightBlock)) errors.push(`missing light family token: ${tok}`);
-      }
-      if (!/--bg\s*:\s*(?:var\([^,)]+,\s*)?#0b0d12\b/i.test(darkBlock)) {
-        errors.push(`dark theme --bg must be ${DARK_BG_HEX}`);
-      }
-      if (!/--ac\s*:\s*#6895ff\b/i.test(darkBlock)) {
-        errors.push(`dark theme --ac must be ${DARK_ACCENT_HEX}`);
-      }
-      if (!/--ok\s*:\s*#34d399\b/i.test(darkBlock)) {
-        errors.push(`dark theme --ok must be ${DARK_OK_HEX}`);
-      }
-      if (!/--bg\s*:\s*(?:var\([^,)]+,\s*)?#f8fafd\b/i.test(lightBlock)) {
-        errors.push(`light theme --bg must be ${LIGHT_BG_HEX}`);
-      }
-      if (!/--ac\s*:\s*#2952cc\b/i.test(lightBlock)) {
-        errors.push(`light theme --ac must be ${LIGHT_ACCENT_HEX}`);
-      }
-      if (!/--ok\s*:\s*#059669\b/i.test(lightBlock)) {
-        errors.push(`light theme --ok must be ${LIGHT_OK_HEX}`);
-      }
-    }
-    if (!/prefers-reduced-motion\s*:\s*reduce/i.test(combinedCss)) {
-      errors.push("missing @media (prefers-reduced-motion: reduce) rule");
-    }
-  }
-
   return { ok: errors.length === 0, bytes, warnings, errors };
 }
 
-/**
- * Throws an Error listing every failed invariant if `html` violates the Panel QA gate.
- */
-export function assertPanelInvariants(
-  html: string,
-  options: PanelGuardOptions = {}
-): PanelGuardResult {
-  const report = checkPanelInvariants(html, options);
-  if (!report.ok) {
-    throw new Error(`Panel invariant gate failed (${report.bytes} B):\n- ${report.errors.join("\n- ")}`);
-  }
-  return report;
+export function assertPanelInvariants(html: string, options: PanelGuardOptions = {}): PanelGuardResult {
+  const r = checkPanelInvariants(html, options);
+  if (!r.ok) throw new Error(`Panel invariant gate failed (${r.bytes} B):\n- ${r.errors.join("\n- ")}`);
+  return r;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
 }
 
-function flattenI18nEntries(
-  input: unknown,
-  localeName: string
-): { entries: Map<string, string>; errors: string[] } {
+function flattenI18n(input: unknown, locale: string): { entries: Map<string, string>; errors: string[] } {
   const entries = new Map<string, string>();
   const errors: string[] = [];
-
   if (!(input instanceof Map) && !isPlainObject(input)) {
-    errors.push(
-      `Invalid ${localeName} translation map: expected a plain { key: string } object or Map (e.g., I18N.${localeName}).`
-    );
+    errors.push(`Invalid ${locale} translation map: expected a plain { key: string } object or Map.`);
     return { entries, errors };
   }
-
   const walk = (node: ReadonlyMap<unknown, unknown> | Record<string, unknown>, prefix: string): void => {
-    const iter = node instanceof Map ? node.entries() : Object.entries(node);
-    for (const [rawKey, val] of iter) {
-      const key = String(rawKey);
-      const fullKey = prefix ? `${prefix}.${key}` : key;
-      if (typeof val === "string") {
-        entries.set(fullKey, val);
-      } else if (val instanceof Map || isPlainObject(val)) {
-        walk(val, fullKey);
-      } else {
+    for (const [rawKey, val] of node instanceof Map ? node.entries() : Object.entries(node)) {
+      const fullKey = prefix ? `${prefix}.${String(rawKey)}` : String(rawKey);
+      if (typeof val === "string") entries.set(fullKey, val);
+      else if (val instanceof Map || isPlainObject(val)) walk(val, fullKey);
+      else {
         const kind = val === null ? "null" : Array.isArray(val) ? "array" : typeof val;
-        errors.push(
-          `Invalid ${localeName} value at "${fullKey}": expected string (got ${kind}) — replace with a string or nested object.`
-        );
+        errors.push(`Invalid ${locale} value at "${fullKey}": expected string (got ${kind}).`);
       }
     }
   };
-
   walk(input as ReadonlyMap<unknown, unknown> | Record<string, unknown>, "");
   return { entries, errors };
 }
 
 function extractPlaceholders(str: string): Map<string, number> {
   const counts = new Map<string, number>();
-  for (const m of str.matchAll(PLACEHOLDER_RE)) {
-    const token = `{${m[1]}}`;
-    counts.set(token, (counts.get(token) || 0) + 1);
+  PLACEHOLDER_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = PLACEHOLDER_RE.exec(str)) !== null) {
+    const tok = `{${m[1]}}`;
+    counts.set(tok, (counts.get(tok) || 0) + 1);
   }
   return counts;
 }
 
-function formatPlaceholders(counts: ReadonlyMap<string, number>): string {
-  if (counts.size === 0) return "none";
-  return [...counts.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([tok, n]) => (n > 1 ? `${tok} x${n}` : tok))
-    .join(", ");
-}
+const fmtPh = (counts: ReadonlyMap<string, number>): string =>
+  counts.size === 0
+    ? "none"
+    : [...counts.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([tok, n]) => (n > 1 ? `${tok} x${n}` : tok))
+        .join(", ");
 
-function placeholderCountsEqual(a: ReadonlyMap<string, number>, b: ReadonlyMap<string, number>): boolean {
-  if (a.size !== b.size) return false;
-  for (const [k, v] of a) {
-    if (b.get(k) !== v) return false;
-  }
-  return true;
-}
-
-function previewText(str: string, maxLen = 48): string {
+const preview = (str: string, maxLen = 48): string => {
   const compact = str.replace(/\s+/g, " ").trim();
   return compact.length > maxLen ? `${compact.slice(0, maxLen - 3)}...` : compact;
-}
+};
 
-/**
- * Verifies 1:1 key and `{placeholder}` parity between `enMap` and `zhMap`.
- * Returns `{ ok, checkedKeys, warnings, errors }` with actionable remediation errors.
- */
 export function checkI18nParity(enMap: I18nMap, zhMap: I18nMap): I18nCheckResult {
-  const warnings: string[] = [];
-  const enParsed = flattenI18nEntries(enMap, "en");
-  const zhParsed = flattenI18nEntries(zhMap, "zh");
-  const errors = [...enParsed.errors, ...zhParsed.errors];
+  const en = flattenI18n(enMap, "en");
+  const zh = flattenI18n(zhMap, "zh");
+  const errors = [...en.errors, ...zh.errors];
 
-  for (const [key, enVal] of enParsed.entries) {
-    const zhVal = zhParsed.entries.get(key);
+  for (const [key, enVal] of en.entries) {
+    const zhVal = zh.entries.get(key);
     if (zhVal === undefined) {
       errors.push(
-        `Missing zh translation for key "${key}" (en: "${previewText(enVal)}") — add "${key}" to your zh dictionary to restore 1:1 parity.`
+        `Missing zh translation for key "${key}" (en: "${preview(enVal)}") — ` +
+          `add "${key}" to your zh dictionary to restore 1:1 parity.`
       );
       continue;
     }
     const enEmpty = enVal.trim().length === 0;
     const zhEmpty = zhVal.trim().length === 0;
     if (enEmpty !== zhEmpty) {
-      const emptyLocale = zhEmpty ? "zh" : "en";
-      const nonEmptyVal = zhEmpty ? enVal : zhVal;
-      errors.push(
-        `Empty ${emptyLocale} translation for key "${key}" (other locale: "${previewText(nonEmptyVal)}") — provide translated copy instead of an empty string.`
-      );
+      const loc = zhEmpty ? "zh" : "en";
+      errors.push(`Empty ${loc} translation for key "${key}" (other locale: "${preview(zhEmpty ? enVal : zhVal)}").`);
       continue;
     }
-    const enPh = extractPlaceholders(enVal);
-    const zhPh = extractPlaceholders(zhVal);
-    if (!placeholderCountsEqual(enPh, zhPh)) {
+    if (enVal.includes("{") || zhVal.includes("{")) {
+      const enPh = extractPlaceholders(enVal);
+      const zhPh = extractPlaceholders(zhVal);
+      let same = enPh.size === zhPh.size;
+      if (same) {
+        for (const [k, v] of enPh) {
+          if (zhPh.get(k) !== v) {
+            same = false;
+            break;
+          }
+        }
+      }
+      if (!same) {
+        errors.push(
+          `Placeholder mismatch for i18n key "${key}": en uses [${fmtPh(enPh)}] ` +
+            `but zh uses [${fmtPh(zhPh)}] — keep identical {placeholder} tokens in both locales.`
+        );
+      }
+    }
+  }
+  for (const key of zh.entries.keys()) {
+    if (!en.entries.has(key)) {
       errors.push(
-        `Placeholder mismatch for i18n key "${key}": en uses [${formatPlaceholders(enPh)}] but zh uses [${formatPlaceholders(zhPh)}] — keep identical {placeholder} tokens in both locales.`
+        `Extra zh translation key "${key}" missing from en — ` +
+          `add "${key}" to your en dictionary or remove the stale zh key.`
       );
     }
   }
-
-  for (const key of zhParsed.entries.keys()) {
-    if (!enParsed.entries.has(key)) {
-      errors.push(
-        `Extra zh translation key "${key}" missing from en — add "${key}" to your en dictionary or remove the stale zh key.`
-      );
-    }
-  }
-
-  return { ok: errors.length === 0, checkedKeys: enParsed.entries.size, warnings, errors };
+  return { ok: errors.length === 0, checkedKeys: en.entries.size, warnings: [], errors };
 }
 
-/**
- * Throws an Error listing every i18n parity violation if `enMap` and `zhMap` diverge.
- */
 export function assertI18nParity(enMap: I18nMap, zhMap: I18nMap): I18nCheckResult {
-  const report = checkI18nParity(enMap, zhMap);
-  if (!report.ok) {
-    throw new Error(`i18n parity gate failed (${report.checkedKeys} keys):\n- ${report.errors.join("\n- ")}`);
-  }
-  return report;
+  const r = checkI18nParity(enMap, zhMap);
+  if (!r.ok) throw new Error(`i18n parity gate failed (${r.checkedKeys} keys):\n- ${r.errors.join("\n- ")}`);
+  return r;
 }
 
-/**
- * Flags stray CJK characters or CJK punctuation in English UI copy (`enMap`).
- * Pass `{ allowKeys: ["langZh"] }` if specific keys intentionally render localized language labels.
- */
 export function checkEnNoCjk(enMap: I18nMap, options: EnNoCjkOptions = {}): I18nCheckResult {
-  const warnings: string[] = [];
-  const allowKeys = new Set(
+  const allow = new Set(
     Array.isArray(options.allowKeys) || options.allowKeys instanceof Set ? options.allowKeys : []
   );
-  const parsed = flattenI18nEntries(enMap, "en");
+  const parsed = flattenI18n(enMap, "en");
   const errors = [...parsed.errors];
-
   for (const [key, val] of parsed.entries) {
-    if (allowKeys.has(key)) continue;
-    const matches = val.match(CJK_CHAR_RE);
+    if (allow.has(key)) continue;
+    const matches = val.match(CJK_RE);
     if (matches && matches.length > 0) {
-      const uniqueChars = [...new Set(matches)].slice(0, 6).join("");
+      const chars = [...new Set(matches)].slice(0, 6).join("");
       errors.push(
-        `Stray CJK character(s) [${uniqueChars}] in EN copy for key "${key}": "${previewText(val)}" — replace with English copy (or pass "${key}" in options.allowKeys if intentionally localized).`
+        `Stray CJK character(s) [${chars}] in EN copy for key "${key}": "${preview(val)}" — ` +
+          `replace with English copy (or pass "${key}" in options.allowKeys if intentionally localized).`
       );
     }
   }
-
-  return { ok: errors.length === 0, checkedKeys: parsed.entries.size, warnings, errors };
+  return { ok: errors.length === 0, checkedKeys: parsed.entries.size, warnings: [], errors };
 }
 
-/**
- * Throws an Error if English UI copy contains unexpected CJK characters.
- */
 export function assertEnNoCjk(enMap: I18nMap, options: EnNoCjkOptions = {}): I18nCheckResult {
-  const report = checkEnNoCjk(enMap, options);
-  if (!report.ok) {
-    throw new Error(`EN no-CJK gate failed (${report.checkedKeys} keys):\n- ${report.errors.join("\n- ")}`);
-  }
-  return report;
+  const r = checkEnNoCjk(enMap, options);
+  if (!r.ok) throw new Error(`EN no-CJK gate failed (${r.checkedKeys} keys):\n- ${r.errors.join("\n- ")}`);
+  return r;
 }
 
-export const DEFAULT_RPC_METHODS = Object.freeze([
-  "callTool",
-  "callServerTool",
-  "callServerToolWithMetrics",
-] as const);
+// --- Zero-Copy Typed-Array Lexer & Scoped Parallel-RPC Burst Guard ---
 
 const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-const CONTROL_FLOW_PAREN_KEYWORDS = new Set(["if", "while", "for", "with", "catch"]);
-const REGEX_PRECEDING_KEYWORDS = new Set([
-  "return",
-  "throw",
-  "case",
-  "in",
-  "of",
-  "typeof",
-  "void",
-  "delete",
-  "await",
-  "yield",
-  "else",
-  "do",
+const CTRL_KW = new Set(["if", "while", "for", "with", "catch"]);
+const REGEX_KW = new Set([
+  "return", "throw", "case", "in", "of", "typeof", "void", "delete", "await", "yield", "else", "do",
 ]);
-const REGEX_PRECEDING_PUNCT = new Set([
-  "",
-  "(",
-  ")ctrl",
-  "[",
-  "{",
-  ",",
-  ";",
-  ":",
-  "?",
-  "!",
-  "=",
-  "+",
-  "-",
-  "*",
-  "%",
-  "&",
-  "|",
-  "^",
-  "~",
-  "<",
-  ">",
-]);
+const STANDALONE_IDENT_RE = /(?<!(?:\?\.|\.)\s*)\b([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
+const AWAITED_RECV_RE =
+  /\bawait\s*(?:\(\s*)*(?:(?:this|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\([^()]*\)\s*)?(?:\?\.|\.)\s*)*(?:(?:this|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\([^()]*\)\s*)?)?$/;
 
-function isJsLineTerminator(ch: string): boolean {
-  return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
-}
+const PK_OTHER = 0;
+const PK_REGEX = 1;
+const PK_CTRL = 2;
+const PK_DOT = 3;
 
-function maskChar(ch: string): string {
-  return isJsLineTerminator(ch) ? ch : " ";
-}
+const isLineTerm = (c: number): boolean => c === 10 || c === 13 || c === 0x2028 || c === 0x2029;
+const isIdStart = (c: number): boolean =>
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+const isIdCont = (c: number): boolean => isIdStart(c) || (c >= 48 && c <= 57);
+const isWs = (c: number): boolean => c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
 
-function escapeRegExp(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+interface LexOut {
+  masked: string;
+  blocks: Array<{ start: number; end: number }>;
+  braceToBlock: Map<number, number>;
+  sawPromise: boolean;
 }
 
 /**
- * Masks JS/TS comments, quoted strings, regex literals, and non-interpolated template text
- * with spaces while preserving exact UTF-16 offsets, line breaks, and `${...}` expressions.
+ * In-place typed-array JS/TS masker & brace-block collector.
+ * Uses Latin-1 Buffer for pure-ASCII inputs (1 B/char) and UTF-16LE Uint16Array otherwise,
+ * avoiding thousands of intermediate string slice allocations.
  */
-function maskJsNonCode(source: string): string {
+function lexJsMaskAndBlocks(source: string): LexOut {
   const n = source.length;
-  const out = new Array<string>(n);
-  const tplBraceDepths: number[] = [];
+  const isAscii = Buffer.byteLength(source, "utf8") === n;
+  const buf = Buffer.from(source, isAscii ? "latin1" : "utf16le");
+  const arr: Uint8Array | Uint16Array = isAscii
+    ? buf
+    : new Uint16Array(buf.buffer, buf.byteOffset, n);
+
+  const blocks: Array<{ start: number; end: number }> = [{ start: 0, end: n }];
+  const braceToBlock = new Map<number, number>();
+  const blockStack: number[] = [0];
+  const tplDepths: number[] = [];
   const parenStack: boolean[] = [];
   let braceDepth = 0;
-  let prevToken = "";
+  let prevKind = PK_REGEX;
+  let sawPromise = false;
   let i = 0;
 
-  const scanTemplateText = (): void => {
+  const maskChar = (idx: number): void => {
+    if (!isLineTerm(arr[idx])) arr[idx] = 32;
+  };
+
+  const scanTemplate = (): void => {
     while (i < n) {
-      const ch = source[i];
-      if (ch === "\\") {
-        out[i] = maskChar(ch);
-        i += 1;
-        if (i < n) {
-          out[i] = maskChar(source[i]);
-          i += 1;
-        }
+      const c = arr[i];
+      if (c === 92) {
+        maskChar(i++);
+        if (i < n) maskChar(i++);
         continue;
       }
-      if (ch === "$" && source[i + 1] === "{") {
-        out[i] = " ";
-        out[i + 1] = " ";
-        tplBraceDepths.push(braceDepth);
-        braceDepth += 1;
-        prevToken = "{";
-        i += 2;
+      if (c === 36 && i + 1 < n && arr[i + 1] === 123) {
+        arr[i++] = 32;
+        arr[i++] = 32;
+        tplDepths.push(braceDepth++);
+        prevKind = PK_REGEX;
         return;
       }
-      out[i] = maskChar(ch);
-      i += 1;
-      if (ch === "`") {
-        prevToken = '"';
+      maskChar(i++);
+      if (c === 96) {
+        prevKind = PK_OTHER;
         return;
       }
     }
   };
 
   while (i < n) {
-    const ch = source[i];
-    const next = source[i + 1] ?? "";
-
-    if (ch === "/" && next === "/") {
-      out[i] = " ";
-      out[i + 1] = " ";
-      i += 2;
-      while (i < n && !isJsLineTerminator(source[i])) {
-        out[i] = " ";
-        i += 1;
+    const c = arr[i];
+    if (c === 47) {
+      const next = i + 1 < n ? arr[i + 1] : 0;
+      if (next === 47) {
+        arr[i++] = 32;
+        arr[i++] = 32;
+        while (i < n && !isLineTerm(arr[i])) arr[i++] = 32;
+        continue;
       }
-      continue;
-    }
-
-    if (ch === "/" && next === "*") {
-      out[i] = " ";
-      out[i + 1] = " ";
-      i += 2;
-      while (i < n) {
-        if (source[i] === "*" && source[i + 1] === "/") {
-          out[i] = " ";
-          out[i + 1] = " ";
-          i += 2;
-          break;
-        }
-        out[i] = maskChar(source[i]);
-        i += 1;
-      }
-      continue;
-    }
-
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      out[i] = " ";
-      i += 1;
-      while (i < n) {
-        const c = source[i];
-        if (c === "\\") {
-          out[i] = maskChar(c);
-          i += 1;
-          if (i < n) {
-            out[i] = maskChar(source[i]);
-            i += 1;
+      if (next === 42) {
+        arr[i++] = 32;
+        arr[i++] = 32;
+        while (i < n) {
+          if (arr[i] === 42 && i + 1 < n && arr[i + 1] === 47) {
+            arr[i++] = 32;
+            arr[i++] = 32;
+            break;
           }
-          continue;
+          maskChar(i++);
         }
-        out[i] = maskChar(c);
-        i += 1;
-        if (c === quote || isJsLineTerminator(c)) break;
+        continue;
       }
-      prevToken = '"';
-      continue;
-    }
-
-    if (ch === "`") {
-      out[i] = " ";
-      i += 1;
-      scanTemplateText();
-      continue;
-    }
-
-    if (
-      ch === "/" &&
-      (REGEX_PRECEDING_PUNCT.has(prevToken) || REGEX_PRECEDING_KEYWORDS.has(prevToken))
-    ) {
-      let j = i + 1;
-      let inClass = false;
-      let closed = false;
-      while (j < n) {
-        const rc = source[j];
-        if (isJsLineTerminator(rc)) break;
-        if (rc === "\\") {
-          j += 2;
-          continue;
-        }
-        if (rc === "[") inClass = true;
-        else if (rc === "]") inClass = false;
-        else if (rc === "/" && !inClass) {
-          closed = true;
+      if (prevKind === PK_REGEX) {
+        let j = i + 1;
+        let inClass = false;
+        let closed = false;
+        while (j < n) {
+          const rc = arr[j];
+          if (isLineTerm(rc)) break;
+          if (rc === 92) { j += 2; continue; }
+          if (rc === 91) inClass = true;
+          else if (rc === 93) inClass = false;
+          else if (rc === 47 && !inClass) {
+            closed = true;
+            j += 1;
+            while (j < n && ((arr[j] >= 65 && arr[j] <= 90) || (arr[j] >= 97 && arr[j] <= 122))) j += 1;
+            break;
+          }
           j += 1;
-          while (j < n && /[A-Za-z]/.test(source[j])) j += 1;
-          break;
         }
-        j += 1;
+        if (closed) {
+          for (let k = i; k < j; k += 1) maskChar(k);
+          prevKind = PK_OTHER;
+          i = j;
+          continue;
+        }
       }
-      if (closed) {
-        for (let k = i; k < j; k += 1) out[k] = maskChar(source[k]);
-        prevToken = "/re/";
-        i = j;
-        continue;
-      }
-    }
-
-    if (/[A-Za-z_$]/.test(ch)) {
-      let j = i + 1;
-      while (j < n && /[A-Za-z0-9_$]/.test(source[j])) j += 1;
-      const ident = source.slice(i, j);
-      for (let k = i; k < j; k += 1) out[k] = source[k];
-      prevToken = prevToken === "." ? `.${ident}` : ident;
-      i = j;
-      continue;
-    }
-
-    if (/[0-9]/.test(ch)) {
-      let j = i + 1;
-      while (j < n && /[0-9A-Za-z_.]/.test(source[j])) j += 1;
-      for (let k = i; k < j; k += 1) out[k] = source[k];
-      prevToken = "0";
-      i = j;
-      continue;
-    }
-
-    if (ch === "(") {
-      out[i] = ch;
-      parenStack.push(CONTROL_FLOW_PAREN_KEYWORDS.has(prevToken));
-      prevToken = "(";
+      prevKind = PK_REGEX;
       i += 1;
       continue;
     }
-
-    if (ch === ")") {
-      out[i] = ch;
-      const isCtrl = parenStack.pop() === true;
-      prevToken = isCtrl ? ")ctrl" : ")";
+    if (c === 39 || c === 34) {
+      arr[i++] = 32;
+      while (i < n) {
+        const sc = arr[i];
+        if (sc === 92) {
+          maskChar(i++);
+          if (i < n) maskChar(i++);
+          continue;
+        }
+        maskChar(i++);
+        if (sc === c || isLineTerm(sc)) break;
+      }
+      prevKind = PK_OTHER;
+      continue;
+    }
+    if (c === 96) {
+      arr[i++] = 32;
+      scanTemplate();
+      continue;
+    }
+    if (isIdStart(c)) {
+      let j = i + 1;
+      while (j < n && isIdCont(arr[j])) j += 1;
+      const len = j - i;
+      if (len === 7 && c === 80 && source.startsWith("Promise", i)) sawPromise = true;
+      if (prevKind === PK_DOT || len < 2 || len > 6) {
+        prevKind = PK_OTHER;
+      } else {
+        const kw = source.slice(i, j);
+        prevKind = CTRL_KW.has(kw) ? PK_CTRL : REGEX_KW.has(kw) ? PK_REGEX : PK_OTHER;
+      }
+      i = j;
+      continue;
+    }
+    if (c >= 48 && c <= 57) {
+      let j = i + 1;
+      while (j < n && (isIdCont(arr[j]) || arr[j] === 46)) j += 1;
+      prevKind = PK_OTHER;
+      i = j;
+      continue;
+    }
+    if (c === 40) {
+      parenStack.push(prevKind === PK_CTRL);
+      prevKind = PK_REGEX;
       i += 1;
       continue;
     }
-
-    if (ch === "{") {
-      out[i] = ch;
+    if (c === 41) {
+      prevKind = parenStack.pop() === true ? PK_REGEX : PK_OTHER;
+      i += 1;
+      continue;
+    }
+    if (c === 123) {
+      const idx = blocks.length;
+      blocks.push({ start: i, end: n });
+      braceToBlock.set(i, idx);
+      blockStack.push(idx);
       braceDepth += 1;
-      prevToken = "{";
+      prevKind = PK_REGEX;
       i += 1;
       continue;
     }
-
-    if (ch === "}") {
-      if (
-        tplBraceDepths.length > 0 &&
-        braceDepth - 1 === tplBraceDepths[tplBraceDepths.length - 1]
-      ) {
-        tplBraceDepths.pop();
+    if (c === 125) {
+      if (tplDepths.length > 0 && braceDepth - 1 === tplDepths[tplDepths.length - 1]) {
+        tplDepths.pop();
         braceDepth -= 1;
-        out[i] = " ";
-        i += 1;
-        scanTemplateText();
+        arr[i++] = 32;
+        scanTemplate();
         continue;
       }
-      out[i] = ch;
+      if (blockStack.length > 1) blocks[blockStack.pop()!].end = i;
       braceDepth = Math.max(0, braceDepth - 1);
-      prevToken = "}";
+      prevKind = PK_OTHER;
       i += 1;
       continue;
     }
-
-    out[i] = ch;
-    if (!/\s/.test(ch)) {
-      if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
-        if (i + 1 < n) out[i + 1] = next;
-        prevToken = `${ch}${next}`;
+    if (!isWs(c) && !isLineTerm(c)) {
+      const next = i + 1 < n ? arr[i + 1] : 0;
+      if ((c === 43 && next === 43) || (c === 45 && next === 45)) {
+        prevKind = PK_OTHER;
         i += 2;
         continue;
       }
-      prevToken = ch;
+      prevKind = c === 46 ? PK_DOT : c === 93 ? PK_OTHER : PK_REGEX;
     }
     i += 1;
   }
 
-  return out.join("");
+  return { masked: buf.toString(isAscii ? "latin1" : "utf16le"), blocks, braceToBlock, sawPromise };
 }
 
-function skipOptionalTypeArgs(masked: string, start: number): number {
-  let pos = start;
-  while (pos < masked.length && /\s/.test(masked[pos])) pos += 1;
-  if (masked[pos] !== "<") return pos;
-  let angleDepth = 0;
-  let braceDepth = 0;
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  while (pos < masked.length) {
-    const ch = masked[pos];
-    if (ch === "<") {
-      angleDepth += 1;
-    } else if (ch === ">" && masked[pos - 1] !== "=") {
-      angleDepth -= 1;
-      if (angleDepth === 0 && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-        pos += 1;
-        while (pos < masked.length && /\s/.test(masked[pos])) pos += 1;
-        return pos;
-      }
-    } else if (ch === "{") {
-      braceDepth += 1;
-    } else if (ch === "}") {
-      if (braceDepth === 0) return start;
-      braceDepth -= 1;
-    } else if (ch === "(") {
-      parenDepth += 1;
-    } else if (ch === ")") {
-      if (parenDepth === 0) return start;
-      parenDepth -= 1;
-    } else if (ch === "[") {
-      bracketDepth += 1;
-    } else if (ch === "]") {
-      if (bracketDepth === 0) return start;
-      bracketDepth -= 1;
-    } else if (ch === ";" && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-      return start;
-    }
-    pos += 1;
-  }
-  return start;
-}
-
-function findMatchingCloseParen(masked: string, openParen: number): number {
-  let depth = 0;
-  for (let pos = openParen; pos < masked.length; pos += 1) {
-    const ch = masked[pos];
-    if (ch === "(") depth += 1;
-    else if (ch === ")") {
-      depth -= 1;
-      if (depth === 0) return pos;
-    }
+function findMatchingClose(s: string, openPos: number, openCode: number, closeCode: number): number {
+  let d = 0;
+  for (let i = openPos; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c === openCode) d += 1;
+    else if (c === closeCode && --d === 0) return i;
   }
   return -1;
 }
 
-function lineNumberAt(source: string, index: number): number {
-  let line = 1;
-  const end = Math.min(index, source.length);
-  for (let i = 0; i < end; i += 1) {
-    const ch = source[i];
-    if (ch === "\r") {
-      line += 1;
-      if (i + 1 < end && source[i + 1] === "\n") i += 1;
-    } else if (ch === "\n" || ch === "\u2028" || ch === "\u2029") {
-      line += 1;
-    }
+function skipTypeArgs(masked: string, start: number): number {
+  let pos = start;
+  while (pos < masked.length && isWs(masked.charCodeAt(pos))) pos += 1;
+  if (masked.charCodeAt(pos) !== 60) return pos;
+  for (let a = 0, b = 0, p = 0, k = 0; pos < masked.length; pos += 1) {
+    const c = masked.charCodeAt(pos);
+    if (c === 60) a += 1;
+    else if (c === 62 && masked.charCodeAt(pos - 1) !== 61) {
+      if (--a === 0 && b === 0 && p === 0 && k === 0) {
+        pos += 1;
+        while (pos < masked.length && isWs(masked.charCodeAt(pos))) pos += 1;
+        return pos;
+      }
+    } else if (c === 123) b += 1;
+    else if (c === 125) { if (b-- === 0) return start; }
+    else if (c === 40) p += 1;
+    else if (c === 41) { if (p-- === 0) return start; }
+    else if (c === 91) k += 1;
+    else if (c === 93) { if (k-- === 0) return start; }
+    else if (c === 59 && b === 0 && p === 0 && k === 0) return start;
   }
-  return line;
+  return start;
 }
 
-interface ScopedRpcBinding {
+function splitTopCommas(slice: string, angles: boolean): string[] {
+  const parts: string[] = [];
+  let seg = 0;
+  for (let i = 0, p = 0, b = 0, k = 0, a = 0; i < slice.length; i += 1) {
+    const c = slice.charCodeAt(i);
+    if (c === 40) p += 1;
+    else if (c === 41) p = Math.max(0, p - 1);
+    else if (c === 123) b += 1;
+    else if (c === 125) b = Math.max(0, b - 1);
+    else if (c === 91) k += 1;
+    else if (c === 93) k = Math.max(0, k - 1);
+    else if (angles && c === 60) a += 1;
+    else if (angles && c === 62 && slice.charCodeAt(i - 1) !== 61) a = Math.max(0, a - 1);
+    else if (c === 44 && p === 0 && b === 0 && k === 0 && a === 0) {
+      parts.push(slice.slice(seg, i));
+      seg = i + 1;
+    }
+  }
+  parts.push(slice.slice(seg));
+  return parts;
+}
+
+function paramIdents(paramSlice: string): string[] {
+  const out: string[] = [];
+  for (const raw of splitTopCommas(paramSlice, true)) {
+    const s = raw.trim().replace(/^(?:(?:public|private|protected|readonly)\s+)+/, "").replace(/^\.\.\.\s*/, "");
+    const m = /^([A-Za-z_$][A-Za-z0-9_$]*)/.exec(s);
+    if (m && m[1] !== "this") out.push(m[1]);
+  }
+  return out;
+}
+
+function findEnclosingBlock(
+  blocks: ReadonlyArray<{ start: number; end: number }>,
+  offset: number
+): { start: number; end: number } {
+  let lo = 0;
+  let hi = blocks.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (blocks[mid].start <= offset) lo = mid;
+    else hi = mid - 1;
+  }
+  for (let idx = lo; idx >= 0; idx -= 1) {
+    if (blocks[idx].end >= offset) return blocks[idx];
+  }
+  return blocks[0];
+}
+
+interface ScopedBinding {
   ident: string;
   method: string | null;
   declOffset: number;
@@ -1005,363 +1030,200 @@ interface ScopedRpcBinding {
   blockEnd: number;
 }
 
-function extractParamIdents(paramSlice: string): string[] {
-  const idents: string[] = [];
-  let pDepth = 0;
-  let bDepth = 0;
-  let kDepth = 0;
-  let aDepth = 0;
-  let segStart = 0;
+function collectScopedBindings(lex: LexOut, rpcCallRe: RegExp): Map<string, ScopedBinding[]> {
+  const { masked, blocks, braceToBlock } = lex;
+  const byIdent = new Map<string, ScopedBinding[]>();
+  const aliasIdents = new Set<string>();
+  const rpcDeclByOffset = new Map<number, string>();
+  const declLeadRe = /\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=;\r\n\u2028\u2029]+)?=\s*/g;
 
-  const collectSegment = (raw: string): void => {
-    const trimmed = raw
-      .trim()
-      .replace(/^(?:(?:public|private|protected|readonly)\s+)+/, "")
-      .replace(/^\.\.\.\s*/, "");
-    const m = /^([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
-    if (m && m[1] !== "this") {
-      idents.push(m[1]);
+  // Phase 1: walk only actual RPC call sites (not every unrelated const/let/var in a 300 KB bundle).
+  rpcCallRe.lastIndex = 0;
+  let cm: RegExpExecArray | null;
+  while ((cm = rpcCallRe.exec(masked)) !== null) {
+    const callIdx = cm.index;
+    const method = cm[1] ?? null;
+    if (!method) continue;
+    let stmtStart = callIdx;
+    while (stmtStart > 0) {
+      const ch = masked.charCodeAt(stmtStart - 1);
+      if (ch === 59 || ch === 123 || ch === 125) break;
+      if (isLineTerm(ch)) {
+        // Cross newline only when the statement explicitly continues (e.g. `const p =\n callTool()` or `\n  .callTool()`).
+        let prev = stmtStart - 2;
+        while (prev >= 0 && (masked.charCodeAt(prev) === 32 || masked.charCodeAt(prev) === 9 || isLineTerm(masked.charCodeAt(prev)))) {
+          prev -= 1;
+        }
+        let next = stmtStart;
+        while (next < callIdx && (masked.charCodeAt(next) === 32 || masked.charCodeAt(next) === 9)) {
+          next += 1;
+        }
+        const prevCh = prev >= 0 ? masked.charCodeAt(prev) : 0;
+        const nextCh = next < callIdx ? masked.charCodeAt(next) : 0;
+        const continues =
+          prevCh === 61 || // '='
+          prevCh === 40 || // '('
+          prevCh === 46 || // '.'
+          prevCh === 63 || // '?'
+          prevCh === 58 || // ':'
+          prevCh === 38 || // '&'
+          prevCh === 124 || // '|'
+          nextCh === 46; // '.'
+        if (!continues) break;
+      }
+      stmtStart -= 1;
     }
+    const lead = masked.slice(stmtStart, callIdx);
+    declLeadRe.lastIndex = 0;
+    let lastDecl: RegExpExecArray | null = null;
+    let dm: RegExpExecArray | null;
+    while ((dm = declLeadRe.exec(lead)) !== null) lastDecl = dm;
+    if (!lastDecl) continue;
+    const rhsPrefix = lead.slice(lastDecl.index + lastDecl[0].length);
+    if (!/=>|\bfunction\b|\bawait\b/.test(rhsPrefix)) {
+      const declOffset = stmtStart + lastDecl.index;
+      aliasIdents.add(lastDecl[1]);
+      if (!rpcDeclByOffset.has(declOffset)) rpcDeclByOffset.set(declOffset, method);
+    }
+  }
+  if (aliasIdents.size === 0) return byIdent;
+
+  const push = (b: ScopedBinding): void => {
+    if (!aliasIdents.has(b.ident)) return;
+    const list = byIdent.get(b.ident);
+    if (list) list.push(b);
+    else byIdent.set(b.ident, [b]);
   };
 
-  for (let i = 0; i < paramSlice.length; i += 1) {
-    const ch = paramSlice[i];
-    if (ch === "(") pDepth += 1;
-    else if (ch === ")") pDepth = Math.max(0, pDepth - 1);
-    else if (ch === "{") bDepth += 1;
-    else if (ch === "}") bDepth = Math.max(0, bDepth - 1);
-    else if (ch === "[") kDepth += 1;
-    else if (ch === "]") kDepth = Math.max(0, kDepth - 1);
-    else if (ch === "<") aDepth += 1;
-    else if (ch === ">" && paramSlice[i - 1] !== "=") aDepth = Math.max(0, aDepth - 1);
-    else if (ch === "," && pDepth === 0 && bDepth === 0 && kDepth === 0 && aDepth === 0) {
-      collectSegment(paramSlice.slice(segStart, i));
-      segStart = i + 1;
-    }
-  }
-  collectSegment(paramSlice.slice(segStart));
-  return idents;
-}
-
-function findExprEnd(masked: string, start: number): number {
-  let pDepth = 0;
-  let bDepth = 0;
-  let kDepth = 0;
-  for (let i = start; i < masked.length; i += 1) {
-    const ch = masked[i];
-    if (ch === "(") pDepth += 1;
-    else if (ch === ")") {
-      if (pDepth === 0) return i;
-      pDepth -= 1;
-    } else if (ch === "{") bDepth += 1;
-    else if (ch === "}") {
-      if (bDepth === 0) return i;
-      bDepth -= 1;
-    } else if (ch === "[") kDepth += 1;
-    else if (ch === "]") {
-      if (kDepth === 0) return i;
-      kDepth -= 1;
-    } else if ((ch === "," || ch === ";") && pDepth === 0 && bDepth === 0 && kDepth === 0) {
-      return i;
-    }
-  }
-  return masked.length;
-}
-
-function findFunctionBodyBrace(masked: string, afterCloseParen: number): number {
-  let pos = afterCloseParen;
-  let pDepth = 0;
-  let kDepth = 0;
-  let aDepth = 0;
-  let sawColon = false;
-  while (pos < masked.length) {
-    const ch = masked[pos];
-    if (ch === ":" && pDepth === 0 && kDepth === 0 && aDepth === 0) {
-      sawColon = true;
-      pos += 1;
-      continue;
-    }
-    if (ch === "{") {
-      if (!sawColon) return pos;
-      // Inside return type annotation `{ a: string } { ... }`: skip type literal if followed by more type/brace
-      let bDepth = 1;
-      let endBrace = pos + 1;
-      while (endBrace < masked.length && bDepth > 0) {
-        if (masked[endBrace] === "{") bDepth += 1;
-        else if (masked[endBrace] === "}") bDepth -= 1;
-        endBrace += 1;
-      }
-      let look = endBrace;
-      while (look < masked.length && /\s/.test(masked[look])) look += 1;
-      if (masked[look] === "{" || masked[look] === "|" || masked[look] === "&" || masked[look] === "[") {
-        pos = endBrace;
-        continue;
-      }
-      return pos;
-    }
-    if (ch === "(") pDepth += 1;
-    else if (ch === ")") pDepth = Math.max(0, pDepth - 1);
-    else if (ch === "[") kDepth += 1;
-    else if (ch === "]") kDepth = Math.max(0, kDepth - 1);
-    else if (ch === "<") aDepth += 1;
-    else if (ch === ">" && masked[pos - 1] !== "=") aDepth = Math.max(0, aDepth - 1);
-    else if (ch === ";" && pDepth === 0 && kDepth === 0 && aDepth === 0) return -1;
-    pos += 1;
-  }
-  return -1;
-}
-
-function collectScopedRpcBindings(masked: string, rpcCallRe: RegExp): ScopedRpcBinding[] {
-  const blocks: Array<{ start: number; end: number }> = [{ start: 0, end: masked.length }];
-  const braceToBlock = new Map<number, number>();
-  const stack: number[] = [];
-  for (let i = 0; i < masked.length; i += 1) {
-    if (masked[i] === "{") {
-      const idx = blocks.length;
-      blocks.push({ start: i, end: masked.length });
-      braceToBlock.set(i, idx);
-      stack.push(idx);
-    } else if (masked[i] === "}" && stack.length > 0) {
-      const idx = stack.pop()!;
-      blocks[idx].end = i;
-    }
-  }
-
-  interface RawDecl {
-    ident: string;
-    method: string | null;
-    declOffset: number;
-  }
-  const rawDecls: RawDecl[] = [];
-  const declRe =
-    /\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=;\r\n\u2028\u2029]+)?=\s*([^;\r\n\u2028\u2029]+)/g;
-  for (const m of masked.matchAll(declRe)) {
-    const ident = m[1];
-    const rhs = m[2] ?? "";
+  // Phase 2: collect all declarations (both RPC aliases and non-RPC shadows) ONLY for aliasIdents.
+  const aliasAlt = [...aliasIdents]
+    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  const shadowDeclRe = new RegExp(
+    `\\b(?:const|let|var)\\s+(${aliasAlt})\\b\\s*(?::[^=;\\r\\n\\u2028\\u2029]+)?=`,
+    "g"
+  );
+  for (const m of masked.matchAll(shadowDeclRe)) {
     const declOffset = m.index ?? 0;
-    let rpcMethod: string | null = null;
-    if (!/=>|\bfunction\b/.test(rhs)) {
-      rpcCallRe.lastIndex = 0;
-      const callMatch = rpcCallRe.exec(rhs);
-      if (callMatch && !/\bawait\b/.test(rhs.slice(0, callMatch.index))) {
-        rpcMethod = callMatch[1] ?? null;
-      }
-    }
-    rawDecls.push({ ident, method: rpcMethod, declOffset });
+    const blk = findEnclosingBlock(blocks, declOffset);
+    push({
+      ident: m[1],
+      method: rpcDeclByOffset.get(declOffset) ?? null,
+      declOffset,
+      blockStart: blk.start,
+      blockEnd: blk.end,
+    });
   }
 
-  const bindings: ScopedRpcBinding[] = [];
-  if (rawDecls.length > 0) {
-    const activeStack: number[] = [0];
-    let dIdx = 0;
-    for (let i = 0; i < masked.length && dIdx < rawDecls.length; i += 1) {
-      while (dIdx < rawDecls.length && rawDecls[dIdx].declOffset === i) {
-        const blk = blocks[activeStack[activeStack.length - 1]];
-        const d = rawDecls[dIdx];
-        bindings.push({
-          ident: d.ident,
-          method: d.method,
-          declOffset: d.declOffset,
-          blockStart: blk.start,
-          blockEnd: blk.end,
-        });
-        dIdx += 1;
-      }
-      if (masked[i] === "{") {
-        const bIdx = braceToBlock.get(i);
-        if (bIdx !== undefined) activeStack.push(bIdx);
-      } else if (masked[i] === "}" && activeStack.length > 1) {
-        activeStack.pop();
-      }
+  for (const m of masked.matchAll(/\bfunction\b\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*)?/g)) {
+    const open = skipTypeArgs(masked, (m.index ?? 0) + m[0].length);
+    if (masked.charCodeAt(open) !== 40) continue;
+    const close = findMatchingClose(masked, open, 40, 41);
+    if (close === -1) continue;
+    let bodyBrace = -1;
+    let sawColon = false;
+    for (let pos = close + 1, p = 0, k = 0, a = 0; pos < masked.length; pos += 1) {
+      const c = masked.charCodeAt(pos);
+      if (c === 58 && p === 0 && k === 0 && a === 0) sawColon = true;
+      else if (c === 123) {
+        if (!sawColon) { bodyBrace = pos; break; }
+        const end = findMatchingClose(masked, pos, 123, 125);
+        if (end === -1) break;
+        let look = end + 1;
+        while (look < masked.length && isWs(masked.charCodeAt(look))) look += 1;
+        const lc = masked.charCodeAt(look);
+        if (lc === 123 || lc === 124 || lc === 38 || lc === 91) { pos = end; continue; }
+        bodyBrace = pos;
+        break;
+      } else if (c === 40) p += 1;
+      else if (c === 41) p = Math.max(0, p - 1);
+      else if (c === 91) k += 1;
+      else if (c === 93) k = Math.max(0, k - 1);
+      else if (c === 60) a += 1;
+      else if (c === 62 && masked.charCodeAt(pos - 1) !== 61) a = Math.max(0, a - 1);
+      else if (c === 59 && p === 0 && k === 0 && a === 0) break;
     }
-  }
-
-  // Function declarations/expressions: bind parameters (`method: null`) to function body block
-  const fnRe = /\bfunction\b\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*)?/g;
-  for (const m of masked.matchAll(fnRe)) {
-    const afterFn = (m.index ?? 0) + m[0].length;
-    const openParen = skipOptionalTypeArgs(masked, afterFn);
-    if (masked[openParen] !== "(") continue;
-    const closeParen = findMatchingCloseParen(masked, openParen);
-    if (closeParen === -1) continue;
-    const bodyBrace = findFunctionBodyBrace(masked, closeParen + 1);
-    if (bodyBrace === -1) continue;
-    const blkIdx = braceToBlock.get(bodyBrace);
+    const blkIdx = bodyBrace === -1 ? undefined : braceToBlock.get(bodyBrace);
     if (blkIdx === undefined) continue;
     const blk = blocks[blkIdx];
-    for (const ident of extractParamIdents(masked.slice(openParen + 1, closeParen))) {
-      bindings.push({
-        ident,
-        method: null,
-        declOffset: openParen,
-        blockStart: blk.start,
-        blockEnd: blk.end,
-      });
+    for (const ident of paramIdents(masked.slice(open + 1, close))) {
+      push({ ident, method: null, declOffset: open, blockStart: blk.start, blockEnd: blk.end });
     }
   }
 
-  // Arrow functions: `ident => ...` and `(...) => ...`
-  for (const m of masked.matchAll(/=>/g)) {
-    const arrowIdx = m.index ?? 0;
-    let bodyPos = arrowIdx + 2;
-    while (bodyPos < masked.length && /\s/.test(masked[bodyPos])) bodyPos += 1;
-    let scopeStart = arrowIdx;
-    let scopeEnd = masked.length;
-    if (masked[bodyPos] === "{") {
-      const blkIdx = braceToBlock.get(bodyPos);
-      if (blkIdx !== undefined) {
-        scopeStart = blocks[blkIdx].start;
-        scopeEnd = blocks[blkIdx].end;
+  for (let arrow = 0; (arrow = masked.indexOf("=>", arrow)) !== -1; arrow += 2) {
+    let bodyPos = arrow + 2;
+    while (bodyPos < masked.length && isWs(masked.charCodeAt(bodyPos))) bodyPos += 1;
+    const blkIdx = masked.charCodeAt(bodyPos) === 123 ? braceToBlock.get(bodyPos) : undefined;
+    const scopeStart = blkIdx !== undefined ? blocks[blkIdx].start : arrow;
+    let scopeEnd = blkIdx !== undefined ? blocks[blkIdx].end : masked.length;
+    if (blkIdx === undefined) {
+      for (let i = bodyPos, p = 0, b = 0, k = 0; i < masked.length; i += 1) {
+        const c = masked.charCodeAt(i);
+        if (c === 40) p += 1;
+        else if (c === 41) { if (p-- === 0) { scopeEnd = i; break; } }
+        else if (c === 123) b += 1;
+        else if (c === 125) { if (b-- === 0) { scopeEnd = i; break; } }
+        else if (c === 91) k += 1;
+        else if (c === 93) { if (k-- === 0) { scopeEnd = i; break; } }
+        else if ((c === 44 || c === 59) && p === 0 && b === 0 && k === 0) { scopeEnd = i; break; }
       }
-    } else {
-      scopeEnd = findExprEnd(masked, bodyPos);
     }
-
-    let left = arrowIdx - 1;
-    while (left >= 0 && /\s/.test(masked[left])) left -= 1;
-    if (left >= 0 && /[A-Za-z0-9_$]/.test(masked[left])) {
+    let left = arrow - 1;
+    while (left >= 0 && isWs(masked.charCodeAt(left))) left -= 1;
+    if (left >= 0 && isIdCont(masked.charCodeAt(left))) {
       let idStart = left;
-      while (idStart > 0 && /[A-Za-z0-9_$]/.test(masked[idStart - 1])) idStart -= 1;
+      while (idStart > 0 && isIdCont(masked.charCodeAt(idStart - 1))) idStart -= 1;
       const ident = masked.slice(idStart, left + 1);
       if (JS_IDENT_RE.test(ident) && ident !== "async") {
-        bindings.push({
-          ident,
-          method: null,
-          declOffset: idStart,
-          blockStart: idStart,
-          blockEnd: scopeEnd,
-        });
+        push({ ident, method: null, declOffset: idStart, blockStart: idStart, blockEnd: scopeEnd });
         continue;
       }
     }
-    // Walk left past optional return type annotation to find `)` of `(params)`
-    let closeParen = -1;
-    let scan = left;
-    let bDepth = 0;
-    let kDepth = 0;
-    let aDepth = 0;
-    while (scan >= 0) {
-      const ch = masked[scan];
-      if (ch === ")" && bDepth === 0 && kDepth === 0 && aDepth === 0) {
-        closeParen = scan;
-        break;
-      }
-      if (ch === "}") bDepth += 1;
-      else if (ch === "{") {
-        if (bDepth === 0) break;
-        bDepth -= 1;
-      } else if (ch === "]") kDepth += 1;
-      else if (ch === "[") {
-        if (kDepth === 0) break;
-        kDepth -= 1;
-      } else if (ch === ">" && masked[scan - 1] !== "=") aDepth += 1;
-      else if (ch === "<") {
-        if (aDepth === 0) break;
-        aDepth -= 1;
-      } else if ((ch === ";" || ch === ",") && bDepth === 0 && kDepth === 0 && aDepth === 0) {
-        break;
-      }
-      scan -= 1;
+    let close = -1;
+    for (let s = left, b = 0, k = 0, a = 0; s >= 0; s -= 1) {
+      const c = masked.charCodeAt(s);
+      if (c === 41 && b === 0 && k === 0 && a === 0) { close = s; break; }
+      if (c === 125) b += 1;
+      else if (c === 123) { if (b-- === 0) break; }
+      else if (c === 93) k += 1;
+      else if (c === 91) { if (k-- === 0) break; }
+      else if (c === 62 && masked.charCodeAt(s - 1) !== 61) a += 1;
+      else if (c === 60) { if (a-- === 0) break; }
+      else if ((c === 59 || c === 44) && b === 0 && k === 0 && a === 0) break;
     }
-    if (closeParen !== -1) {
-      let depth = 0;
-      let openParen = -1;
-      for (let k = closeParen; k >= 0; k -= 1) {
-        if (masked[k] === ")") depth += 1;
-        else if (masked[k] === "(") {
-          depth -= 1;
-          if (depth === 0) {
-            openParen = k;
-            break;
-          }
-        }
+    if (close !== -1) {
+      let open = -1;
+      for (let s = close, d = 0; s >= 0; s -= 1) {
+        const c = masked.charCodeAt(s);
+        if (c === 41) d += 1;
+        else if (c === 40 && --d === 0) { open = s; break; }
       }
-      if (openParen !== -1) {
-        for (const ident of extractParamIdents(masked.slice(openParen + 1, closeParen))) {
-          bindings.push({
-            ident,
-            method: null,
-            declOffset: openParen,
-            blockStart: Math.min(openParen, scopeStart),
-            blockEnd: scopeEnd,
-          });
+      if (open !== -1) {
+        for (const ident of paramIdents(masked.slice(open + 1, close))) {
+          push({ ident, method: null, declOffset: open, blockStart: Math.min(open, scopeStart), blockEnd: scopeEnd });
         }
       }
     }
   }
-
-  return bindings;
+  return byIdent;
 }
 
-function splitSingleArrayArg(argSlice: string): string[] | null {
-  let start = 0;
-  let end = argSlice.length - 1;
-  while (start <= end && /\s/.test(argSlice[start])) start += 1;
-  while (end >= start && /\s/.test(argSlice[end])) end -= 1;
-  if (start > end || argSlice[start] !== "[" || argSlice[end] !== "]") return null;
-
-  let pDepth = 0;
-  let bDepth = 0;
-  let kDepth = 0;
-  const elems: string[] = [];
-  let elemStart = start + 1;
-  for (let i = start; i <= end; i += 1) {
-    const ch = argSlice[i];
-    if (ch === "[") {
-      kDepth += 1;
-    } else if (ch === "]") {
-      kDepth -= 1;
-      if (kDepth === 0 && i < end) {
-        // `[...]` closed before end of argument list (e.g. `[...].map(...)` or `[a], opts`)
-        return null;
-      }
-    } else if (ch === "(") {
-      pDepth += 1;
-    } else if (ch === ")") {
-      pDepth = Math.max(0, pDepth - 1);
-    } else if (ch === "{") {
-      bDepth += 1;
-    } else if (ch === "}") {
-      bDepth = Math.max(0, bDepth - 1);
-    } else if (ch === "," && kDepth === 1 && pDepth === 0 && bDepth === 0) {
-      const seg = argSlice.slice(elemStart, i).trim();
-      if (seg.length > 0) elems.push(seg);
-      elemStart = i + 1;
-    }
-  }
-  const tail = argSlice.slice(elemStart, end).trim();
-  if (tail.length > 0) elems.push(tail);
-  return elems;
-}
-
-const STANDALONE_IDENT_RE = /(?<!(?:\?\.|\.)\s*)\b([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
-const AWAITED_RECEIVER_SUFFIX_RE =
-  /\bawait\s*(?:\(\s*)*(?:(?:this|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\([^()]*\)\s*)?(?:\?\.|\.)\s*)*(?:(?:this|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\([^()]*\)\s*)?)?$/;
-
-function resolveRpcAliasInSlice(
+function resolveAlias(
   slice: string,
   spanStart: number,
-  scopedBindings: readonly ScopedRpcBinding[]
+  byIdent: ReadonlyMap<string, readonly ScopedBinding[]>
 ): string | null {
-  if (scopedBindings.length === 0) return null;
-  for (const idMatch of slice.matchAll(STANDALONE_IDENT_RE)) {
-    const ident = idMatch[1];
-    let best: ScopedRpcBinding | null = null;
-    for (const b of scopedBindings) {
-      if (
-        b.ident === ident &&
-        b.declOffset < spanStart &&
-        b.blockStart <= spanStart &&
-        spanStart <= b.blockEnd
-      ) {
-        if (
-          !best ||
-          b.blockEnd - b.blockStart < best.blockEnd - best.blockStart ||
-          (b.blockEnd - b.blockStart === best.blockEnd - best.blockStart &&
-            b.declOffset > best.declOffset)
-        ) {
-          best = b;
-        }
+  if (byIdent.size === 0) return null;
+  for (const m of slice.matchAll(STANDALONE_IDENT_RE)) {
+    const list = byIdent.get(m[1]);
+    if (!list) continue;
+    let best: ScopedBinding | null = null;
+    for (const b of list) {
+      if (b.declOffset < spanStart && b.blockStart <= spanStart && spanStart <= b.blockEnd) {
+        const span = b.blockEnd - b.blockStart;
+        const bestSpan = best ? best.blockEnd - best.blockStart : Infinity;
+        if (!best || span < bestSpan || (span === bestSpan && b.declOffset > best.declOffset)) best = b;
       }
     }
     if (best?.method) return best.method;
@@ -1369,107 +1231,98 @@ function resolveRpcAliasInSlice(
   return null;
 }
 
-function findCombinatorBurstMethod(
+function analyzeCombinatorArgs(
   argSlice: string,
   spanStart: number,
   rpcCallRe: RegExp,
-  scopedBindings: readonly ScopedRpcBinding[],
-  fallbackMethod: string
-): string | null {
-  const arrayElems = splitSingleArrayArg(argSlice);
-  if (arrayElems === null) {
+  byIdent: ReadonlyMap<string, readonly ScopedBinding[]>,
+  fallback: string
+): { burst: string | null; singleRpc: string | null } {
+  const trimmed = argSlice.trim();
+  const isSingleArr =
+    trimmed.length >= 2 &&
+    trimmed.charCodeAt(0) === 91 &&
+    trimmed.charCodeAt(trimmed.length - 1) === 93 &&
+    findMatchingClose(trimmed, 0, 91, 93) === trimmed.length - 1;
+  if (!isSingleArr) {
     rpcCallRe.lastIndex = 0;
-    const directHit = rpcCallRe.exec(argSlice);
-    if (directHit) return directHit[1] ?? fallbackMethod;
-    return resolveRpcAliasInSlice(argSlice, spanStart, scopedBindings);
+    const hit = rpcCallRe.exec(argSlice);
+    const burst = hit ? (hit[1] ?? fallback) : resolveAlias(argSlice, spanStart, byIdent);
+    return { burst, singleRpc: burst };
   }
-
+  const elems = splitTopCommas(trimmed.slice(1, -1), false).map((e) => e.trim()).filter(Boolean);
   let inFlight = 0;
-  let firstMethod: string | null = null;
-  for (const elem of arrayElems) {
-    const aliasHit = resolveRpcAliasInSlice(elem, spanStart, scopedBindings);
-    if (aliasHit) return firstMethod ?? aliasHit;
-
+  let first: string | null = null;
+  for (const elem of elems) {
+    const aliasHit = resolveAlias(elem, spanStart, byIdent);
+    if (aliasHit) return { burst: first ?? aliasHit, singleRpc: first ?? aliasHit };
+    if (!elem.includes("(")) continue;
     const isSpread = elem.startsWith("...");
     rpcCallRe.lastIndex = 0;
     const matches = [...elem.matchAll(rpcCallRe)];
     for (const m of matches) {
-      const method = m[1] ?? fallbackMethod;
-      if (!firstMethod) firstMethod = method;
+      const method = m[1] ?? fallback;
+      if (!first) first = method;
       const prefix = elem.slice(0, m.index ?? 0);
-      if (isSpread || /=>|\bfunction\b/.test(prefix)) {
-        return firstMethod;
-      }
-      if (matches.length === 1 && AWAITED_RECEIVER_SUFFIX_RE.test(prefix)) {
-        if (inFlight + 1 >= 2) return firstMethod;
-      } else {
-        inFlight += 1;
-        if (inFlight >= 2) return firstMethod;
-      }
+      if (isSpread || /=>|\bfunction\b/.test(prefix)) return { burst: first, singleRpc: first };
+      if (matches.length === 1 && AWAITED_RECV_RE.test(prefix)) {
+        if (inFlight + 1 >= 2) return { burst: first, singleRpc: first };
+      } else if (++inFlight >= 2) return { burst: first, singleRpc: first };
     }
   }
-  return null;
+  return { burst: null, singleRpc: inFlight === 1 ? first : null };
 }
 
-/**
- * Static source guard detecting unserialized parallel `Promise.all` / `Promise.allSettled`
- * bursts that invoke `.callTool(`, `.callServerTool(`, or `.callServerToolWithMetrics(`
- * concurrently instead of routing through a `maxInFlight = 1` single-flight queue.
- */
+function lineNumberAt(source: string, index: number): number {
+  let line = 1;
+  const end = Math.min(index, source.length);
+  for (let i = 0; i < end; i += 1) {
+    const c = source.charCodeAt(i);
+    if (c === 13) {
+      line += 1;
+      if (i + 1 < end && source.charCodeAt(i + 1) === 10) i += 1;
+    } else if (c === 10 || c === 0x2028 || c === 0x2029) line += 1;
+  }
+  return line;
+}
+
 export function checkRpcSerialization(
   source: string,
   options: RpcSerializationOptions = {}
 ): RpcSerializationResult {
   if (typeof source !== "string") {
-    return {
-      ok: false,
-      violations: [],
-      errors: ["Invalid RPC serialization source: expected a string."],
-    };
+    return { ok: false, violations: [], errors: ["Invalid RPC serialization source: expected a string."] };
   }
-
   const methodList = [...(options.methods ?? DEFAULT_RPC_METHODS)];
   if (methodList.length === 0) {
-    return {
-      ok: false,
-      violations: [],
-      errors: ["Invalid RPC serialization options.methods: expected at least one method identifier."],
-    };
+    return { ok: false, violations: [], errors: ["Invalid RPC serialization options.methods: expected at least one method identifier."] };
   }
   for (const name of methodList) {
     if (typeof name !== "string" || !JS_IDENT_RE.test(name)) {
-      return {
-        ok: false,
-        violations: [],
-        errors: [`Invalid RPC method identifier "${String(name)}" in options.methods.`],
-      };
+      return { ok: false, violations: [], errors: [`Invalid RPC method identifier "${String(name)}" in options.methods.`] };
     }
   }
+  if (!source.includes("Promise")) return { ok: true, violations: [], errors: [] };
 
-  const labelPrefix = options.fileName ? `${options.fileName}:` : "line ";
-  const masked = maskJsNonCode(source);
-
-  interface PromiseCombinatorSpan {
+  const lex = lexJsMaskAndBlocks(source);
+  if (!lex.sawPromise) return { ok: true, violations: [], errors: [] };
+  const { masked } = lex;
+  const spans: Array<{
     combinator: "Promise.all" | "Promise.allSettled";
     start: number;
     openParen: number;
     closeParen: number;
     children: number[];
-  }
+  }> = [];
+  const stack: number[] = [];
 
-  const spans: PromiseCombinatorSpan[] = [];
-  const spanStack: number[] = [];
-  const combinatorRe = /\bPromise\s*\.\s*(allSettled|all)\b/g;
-  for (const m of masked.matchAll(combinatorRe)) {
+  for (const m of masked.matchAll(/\bPromise\s*\.\s*(allSettled|all)\b/g)) {
     const start = m.index ?? 0;
-    const afterName = start + m[0].length;
-    const openParen = skipOptionalTypeArgs(masked, afterName);
-    if (masked[openParen] !== "(") continue;
-    const closeParen = findMatchingCloseParen(masked, openParen);
+    const openParen = skipTypeArgs(masked, start + m[0].length);
+    if (masked.charCodeAt(openParen) !== 40) continue;
+    const closeParen = findMatchingClose(masked, openParen, 40, 41);
     if (closeParen === -1) continue;
-    while (spanStack.length > 0 && spans[spanStack[spanStack.length - 1]].closeParen < start) {
-      spanStack.pop();
-    }
+    while (stack.length > 0 && spans[stack[stack.length - 1]].closeParen < start) stack.pop();
     const idx = spans.length;
     spans.push({
       combinator: m[1] === "allSettled" ? "Promise.allSettled" : "Promise.all",
@@ -1478,79 +1331,78 @@ export function checkRpcSerialization(
       closeParen,
       children: [],
     });
-    if (spanStack.length > 0) {
-      spans[spanStack[spanStack.length - 1]].children.push(idx);
-    }
-    spanStack.push(idx);
+    if (stack.length > 0) spans[stack[stack.length - 1]].children.push(idx);
+    stack.push(idx);
   }
+  if (spans.length === 0) return { ok: true, violations: [], errors: [] };
 
-  if (spans.length === 0) {
-    return { ok: true, violations: [], errors: [] };
-  }
-
-  const methodAlt = methodList.map(escapeRegExp).join("|");
+  const methodAlt = methodList.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
   const rpcCallRe = new RegExp(
     `(?<!\\bfunction\\s+)(?:(?:\\?\\.|\\.)\\s*|\\b)(${methodAlt})\\s*(?:<[^;{}()]*>\\s*)?\\(`,
     "g"
   );
-  const scopedBindings = collectScopedRpcBindings(masked, rpcCallRe);
-
+  const byIdent = collectScopedBindings(lex, rpcCallRe);
+  const labelPrefix = options.fileName ? `${options.fileName}:` : "line ";
   const violations: RpcBurstViolation[] = [];
   const errors: string[] = [];
 
-  for (let idx = 0; idx < spans.length; idx += 1) {
+  const results = new Array<{ burst: string | null; singleRpc: string | null }>(spans.length);
+
+  // Evaluate inner-to-outer so single-RPC nested combinators propagate outstanding in-flight RPCs to parents.
+  for (let idx = spans.length - 1; idx >= 0; idx -= 1) {
     const span = spans[idx];
-    // Mask direct child Promise.all / Promise.allSettled spans in O(children) so nested bursts report at their innermost site.
-    const chars = masked.slice(span.openParen + 1, span.closeParen).split("");
-    for (const childIdx of span.children) {
-      const inner = spans[childIdx];
-      const relStart = inner.start - (span.openParen + 1);
-      const relEnd = Math.min(chars.length, inner.closeParen + 1 - (span.openParen + 1));
-      for (let k = Math.max(0, relStart); k < relEnd; k += 1) chars[k] = " ";
+    let argSlice: string;
+    if (span.children.length === 0) {
+      argSlice = masked.slice(span.openParen + 1, span.closeParen);
+    } else {
+      const parts: string[] = [];
+      let cur = span.openParen + 1;
+      for (const childIdx of span.children) {
+        const inner = spans[childIdx];
+        if (inner.start > cur) parts.push(masked.slice(cur, inner.start));
+        const end = Math.min(span.closeParen, inner.closeParen + 1);
+        const childRes = results[childIdx];
+        if (end > inner.start) {
+          if (!childRes.burst && childRes.singleRpc) {
+            parts.push(`${childRes.singleRpc}()`);
+          } else {
+            parts.push(" ".repeat(end - inner.start));
+          }
+        }
+        cur = Math.max(cur, end);
+      }
+      if (cur < span.closeParen) parts.push(masked.slice(cur, span.closeParen));
+      argSlice = parts.join("");
     }
-    const argSlice = chars.join("");
+    results[idx] = analyzeCombinatorArgs(argSlice, span.start, rpcCallRe, byIdent, methodList[0]);
+  }
 
-    const hitMethod = findCombinatorBurstMethod(
-      argSlice,
-      span.start,
-      rpcCallRe,
-      scopedBindings,
-      methodList[0]
-    );
-
+  for (let idx = 0; idx < spans.length; idx += 1) {
+    const hitMethod = results[idx].burst;
     if (hitMethod) {
+      const span = spans[idx];
       const line = lineNumberAt(source, span.start);
-      const snippet = previewText(source.slice(span.start, Math.min(span.closeParen + 1, span.start + 120)), 72);
-      violations.push({
-        line,
-        combinator: span.combinator,
-        method: hitMethod,
-        snippet,
-      });
+      const snippet = preview(source.slice(span.start, Math.min(span.closeParen + 1, span.start + 120)), 72);
+      violations.push({ line, combinator: span.combinator, method: hitMethod, snippet });
       errors.push(
-        `Unserialized parallel RPC burst at ${labelPrefix}${line}: ${span.combinator}(...) invokes ${hitMethod}() concurrently ("${snippet}") — serialize host tool calls through a maxInFlight = 1 queue instead.`
+        `Unserialized parallel RPC burst at ${labelPrefix}${line}: ${span.combinator}(...) ` +
+          `invokes ${hitMethod}() concurrently ("${snippet}") — serialize host tool calls ` +
+          "through a maxInFlight = 1 queue instead."
       );
     }
   }
-
   return { ok: errors.length === 0, violations, errors };
 }
 
-/**
- * Throws an Error if `source` contains unserialized parallel `Promise.all` / `Promise.allSettled` RPC bursts.
- */
 export function assertRpcSerialization(
   source: string,
   options: RpcSerializationOptions = {}
 ): RpcSerializationResult {
-  const report = checkRpcSerialization(source, options);
-  if (!report.ok) {
-    throw new Error(`RPC serialization gate failed:\n- ${report.errors.join("\n- ")}`);
-  }
-  return report;
+  const r = checkRpcSerialization(source, options);
+  if (!r.ok) throw new Error(`RPC serialization gate failed:\n- ${r.errors.join("\n- ")}`);
+  return r;
 }
 
-// CLI entrypoint: `node panel/guard.ts <panel.html> [--max-bytes 10485760] [--allow-empty-app-root] [--forbid-parallel-rpc]`
 const isMain =
   typeof process !== "undefined" &&
   Boolean(process.argv[1]) &&
@@ -1564,31 +1416,23 @@ if (isMain) {
   let forbidParallelRpcBursts = false;
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === "--max-bytes") {
-      if (!args[i + 1]) {
-        console.error("Error: --max-bytes requires a positive integer value");
-        process.exit(2);
-      }
-      const parsed = Number(args[i + 1]);
-      if (!Number.isInteger(parsed) || parsed <= 0) {
-        console.error(`Error: invalid --max-bytes value: ${args[i + 1]}`);
+      const raw = args[i + 1];
+      const parsed = raw ? Number(raw) : NaN;
+      if (!raw || !Number.isInteger(parsed) || parsed <= 0) {
+        console.error(raw ? `Error: invalid --max-bytes value: ${raw}` : "Error: --max-bytes requires a positive integer value");
         process.exit(2);
       }
       maxBytes = parsed;
       i += 1;
-    } else if (args[i] === "--allow-empty-app-root") {
-      allowEmptyAppRoot = true;
-    } else if (args[i] === "--forbid-parallel-rpc") {
-      forbidParallelRpcBursts = true;
-    } else if (args[i].startsWith("-")) {
+    } else if (args[i] === "--allow-empty-app-root") allowEmptyAppRoot = true;
+    else if (args[i] === "--forbid-parallel-rpc") forbidParallelRpcBursts = true;
+    else if (args[i].startsWith("-")) {
       console.error(`Error: unknown option: ${args[i]}`);
       process.exit(2);
-    } else {
-      if (filePath !== null) {
-        console.error(`Error: unexpected extra argument: ${args[i]}`);
-        process.exit(2);
-      }
-      filePath = args[i];
-    }
+    } else if (filePath !== null) {
+      console.error(`Error: unexpected extra argument: ${args[i]}`);
+      process.exit(2);
+    } else filePath = args[i];
   }
   if (!filePath) {
     console.error("Usage: node panel/guard.ts <panel.html> [--max-bytes 10485760] [--allow-empty-app-root] [--forbid-parallel-rpc]");

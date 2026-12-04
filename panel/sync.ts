@@ -167,7 +167,7 @@ export function createSingleFlightPoller(
       started = false;
       if (queuedForce) {
         queuedForce = false;
-        void trigger(true);
+        void trigger(true).catch(() => {});
       } else {
         onSettled?.();
       }

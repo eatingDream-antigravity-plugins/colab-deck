@@ -1,3 +1,14 @@
+mod account_ops;
 pub mod coordinator;
+mod deploy_ops;
+mod deploy_runner;
+pub mod html;
+mod provision_ops;
+mod refresh_ops;
+mod schemas;
 pub mod server;
+mod session_ops;
+mod snapshot;
+mod snapshot_builder;
+mod state;
 pub mod tools;

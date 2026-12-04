@@ -14,7 +14,7 @@ use crate::util::{
     ensure_private_dir, lock_file, read_private_bounded, write_atomic_private, MAX_STATE_BYTES,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const HISTORY_CAPACITY: usize = 320;
@@ -96,7 +96,7 @@ pub struct BalancePoint {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BalanceHistory {
-    points: VecDeque<BalancePoint>,
+    points: Vec<BalancePoint>,
 }
 
 impl BalanceHistory {
@@ -105,7 +105,7 @@ impl BalanceHistory {
         points.sort_by_key(|p| p.at_secs);
         let mut history = Self::default();
         if let Some(last_ts) = points.last().map(|p| p.at_secs) {
-            history.points = VecDeque::from(points);
+            history.points = points;
             history.compact(last_ts);
         }
         history
@@ -115,7 +115,7 @@ impl BalanceHistory {
         if !balance_cu.is_finite() {
             return;
         }
-        if let Some(last) = self.points.back_mut() {
+        if let Some(last) = self.points.last_mut() {
             if at_secs < last.at_secs {
                 return;
             }
@@ -124,7 +124,7 @@ impl BalanceHistory {
                 return;
             }
         }
-        self.points.push_back(BalancePoint {
+        self.points.push(BalancePoint {
             at_secs,
             balance_cu,
         });
@@ -139,11 +139,11 @@ impl BalanceHistory {
     /// - `> 7d`: pruned
     pub fn compact(&mut self, now_secs: u64) {
         let cutoff = now_secs.saturating_sub(HISTORY_RETENTION_SECS);
-        let latest = self.points.back().copied();
-        let mut out: Vec<BalancePoint> =
-            Vec::with_capacity(self.points.len().min(HISTORY_CAPACITY));
+        let latest = self.points.last().copied();
+        let mut write = 0usize;
         let mut last_bucket: Option<(u8, u64)> = None;
-        for &pt in &self.points {
+        for read in 0..self.points.len() {
+            let pt = self.points[read];
             if pt.at_secs < cutoff || !pt.balance_cu.is_finite() {
                 continue;
             }
@@ -159,8 +159,8 @@ impl BalanceHistory {
             };
             if let Some(key) = bucket {
                 if last_bucket == Some(key) {
-                    if let Some(prev) = out.last_mut() {
-                        *prev = pt;
+                    if write > 0 {
+                        self.points[write - 1] = pt;
                     }
                     continue;
                 }
@@ -168,18 +168,21 @@ impl BalanceHistory {
             } else {
                 last_bucket = None;
             }
-            out.push(pt);
+            self.points[write] = pt;
+            write += 1;
         }
+        self.points.truncate(write);
         if let Some(tail) = latest {
-            if tail.at_secs >= cutoff && out.last().is_none_or(|p| p.at_secs != tail.at_secs) {
-                out.push(tail);
+            if tail.at_secs >= cutoff
+                && self.points.last().is_none_or(|p| p.at_secs != tail.at_secs)
+            {
+                self.points.push(tail);
             }
         }
-        if out.len() > HISTORY_CAPACITY {
-            let excess = out.len() - HISTORY_CAPACITY;
-            out.drain(..excess);
+        if self.points.len() > HISTORY_CAPACITY {
+            let excess = self.points.len() - HISTORY_CAPACITY;
+            self.points.drain(..excess);
         }
-        self.points = VecDeque::from(out);
     }
 
     /// Pre-seed a realistic 7-day curve for zero-billing Demo mode ending at `current_balance`.
@@ -232,7 +235,11 @@ impl BalanceHistory {
     }
 
     pub fn points(&self) -> Vec<BalancePoint> {
-        self.points.iter().copied().collect()
+        self.points.clone()
+    }
+
+    pub(crate) fn as_slice(&self) -> &[BalancePoint] {
+        &self.points
     }
 }
 
@@ -439,30 +446,47 @@ pub(crate) fn attribute_rates_with_history(
         return out;
     };
 
-    let live_endpoints = live
-        .iter()
-        .map(|s| s.endpoint.as_str())
-        .collect::<BTreeSet<_>>();
+    let live_endpoints: HashSet<&str> = live.iter().map(|s| s.endpoint.as_str()).collect();
     ledger.observed_unmanaged.retain(|endpoint, row| {
         row.account_id != account_id
             || live_endpoints.contains(endpoint.as_str())
             || now_secs.saturating_sub(row.last_seen_secs) <= UNMANAGED_RETENTION
     });
 
-    let weights: Vec<_> = live
-        .iter()
-        .map(|s| {
-            let acc = s.accelerator.unwrap_or(Accelerator::None);
-            let hw_k = LedgerData::hw_key(acc, s.high_mem());
-            let w = ledger
-                .hardware_rates
-                .get(&hw_k)
-                .copied()
-                .unwrap_or_else(|| published_rate(acc, s.high_mem()));
-            (s, w.max(0.01))
-        })
-        .collect();
-    let total_w: f64 = weights.iter().map(|(_, w)| *w).sum();
+    let mut ep_to_session: HashMap<&str, usize> = HashMap::with_capacity(live.len());
+    let mut name_to_session: HashMap<&str, usize> = HashMap::new();
+    let mut live_names: Option<HashSet<&str>> = None;
+    for (idx, row) in ledger.sessions.iter().enumerate() {
+        if row.account_id != account_id || !row.is_active() {
+            continue;
+        }
+        if let Some(ep) = row.endpoint.as_deref() {
+            if let Some(&live_ep) = live_endpoints.get(ep) {
+                ep_to_session.entry(live_ep).or_insert(idx);
+            }
+        } else if row.pending_stop.is_none() && row.allocation.is_none() {
+            let names = live_names
+                .get_or_insert_with(|| live.iter().filter_map(|s| s.name.as_deref()).collect());
+            if let Some(&live_name) = names.get(row.name.as_str()) {
+                name_to_session.entry(live_name).or_insert(idx);
+            }
+        }
+    }
+
+    let mut weights = Vec::with_capacity(live.len());
+    let mut total_w = 0.0;
+    for s in live {
+        let acc = s.accelerator.unwrap_or(Accelerator::None);
+        let hw_k = LedgerData::hw_key_str(acc, s.high_mem());
+        let w = ledger
+            .hardware_rates
+            .get(hw_k)
+            .copied()
+            .unwrap_or_else(|| published_rate(acc, s.high_mem()))
+            .max(0.01);
+        total_w += w;
+        weights.push((s, w));
+    }
     let total_rate = usage.filter(|sample| {
         live.len() > 1
             && sample.assignments as usize == live.len()
@@ -488,8 +512,17 @@ pub(crate) fn attribute_rates_with_history(
                 .insert(LedgerData::hw_key(acc, session.high_mem()), value);
         }
         let share = rate.map(|(value, _)| value);
-        if let Some(tracked) = ledger
-            .find_live_mut(account_id, session)
+        let tracked_idx = ep_to_session
+            .get(session.endpoint.as_str())
+            .copied()
+            .or_else(|| {
+                session
+                    .name
+                    .as_deref()
+                    .and_then(|n| name_to_session.get(n).copied())
+            });
+        if let Some(tracked) = tracked_idx
+            .and_then(|i| ledger.sessions.get_mut(i))
             .filter(|row| row.name != "[?]")
         {
             if let Some(value) = measured {
@@ -562,8 +595,8 @@ pub fn session_estimated_rate(
     if let Some(r) = session.measured_rate_cu_per_hour {
         return (r, true);
     }
-    let hw_k = LedgerData::hw_key(session.accelerator, session.high_mem);
-    if let Some(&r) = ledger.hardware_rates.get(&hw_k) {
+    let hw_k = LedgerData::hw_key_str(session.accelerator, session.high_mem);
+    if let Some(&r) = ledger.hardware_rates.get(hw_k) {
         return (r, false);
     }
     (published_rate(session.accelerator, session.high_mem), false)
@@ -696,7 +729,7 @@ mod tests {
             let live = std::slice::from_ref(&t4);
             // Independent ledger handles model another polling process taking over.
             let writer = SessionLedger::new(root.path());
-            let (rates, _) = writer
+            let (rates, _, _) = writer
                 .update(|ledger| {
                     ledger.reconcile(account, live, now);
                     Ok(attribute_rates(

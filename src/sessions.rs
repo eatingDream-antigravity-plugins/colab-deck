@@ -7,16 +7,17 @@ use crate::cli::ServerSession;
 use crate::error::{Error, ErrorKind, Result};
 use crate::settings::{Accelerator, GuardPolicy};
 use crate::util::{
-    ensure_private_dir, fnv1a_64, lock_file, read_private_bounded, write_atomic_private,
-    PrivateDir, MAX_STATE_BYTES,
+    ensure_private_dir, fnv1a_64, lock_file, read_private_bounded, read_private_bounded_stamped,
+    write_atomic_private, DiskStamp, PrivateDir, MAX_STATE_BYTES,
 };
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+
+mod history;
+pub(crate) use history::recover_cli_history;
 
 /// What the host knows about a session's VM-side watchdog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,9 +239,27 @@ pub(crate) struct DeployRunMetadata {
 }
 
 impl LedgerData {
-    pub fn hw_key(acc: Accelerator, high_mem: bool) -> String {
+    pub(crate) fn hw_key_str(acc: Accelerator, high_mem: bool) -> &'static str {
         let hm = high_mem && acc.supports_high_mem();
-        format!("{}:{}", acc.as_str(), if hm { "hi" } else { "std" })
+        match (acc, hm) {
+            (Accelerator::None, false) => "NONE:std",
+            (Accelerator::None, true) => "NONE:hi",
+            (Accelerator::T4, false) => "T4:std",
+            (Accelerator::T4, true) => "T4:hi",
+            (Accelerator::L4, _) => "L4:std",
+            (Accelerator::G4, false) => "G4:std",
+            (Accelerator::G4, true) => "G4:hi",
+            (Accelerator::A100, false) => "A100:std",
+            (Accelerator::A100, true) => "A100:hi",
+            (Accelerator::H100, false) => "H100:std",
+            (Accelerator::H100, true) => "H100:hi",
+            (Accelerator::TpuV5e1, _) => "V5E1:std",
+            (Accelerator::TpuV6e1, _) => "V6E1:std",
+        }
+    }
+
+    pub fn hw_key(acc: Accelerator, high_mem: bool) -> String {
+        Self::hw_key_str(acc, high_mem).to_owned()
     }
 
     pub fn active_for_account(&self, account_id: &str) -> Vec<&TrackedSession> {
@@ -354,7 +373,14 @@ impl LedgerData {
         now: u64,
         generation: u64,
     ) {
-        let endpoints: BTreeSet<_> = live.iter().map(|row| row.endpoint.as_str()).collect();
+        let mut by_endpoint: HashMap<&str, &ServerSession> = HashMap::with_capacity(live.len());
+        let mut by_name: HashMap<&str, &ServerSession> = HashMap::with_capacity(live.len());
+        for row in live {
+            by_endpoint.insert(row.endpoint.as_str(), row);
+            if let Some(name) = row.name.as_deref() {
+                by_name.insert(name, row);
+            }
+        }
         for s in &mut self.sessions {
             if s.account_id != account_id
                 || !s.is_active()
@@ -374,10 +400,10 @@ impl LedgerData {
             if s.endpoint.is_none() && s.pending_stop.is_some() {
                 continue;
             }
-            let found = live.iter().find(|l| match &s.endpoint {
-                Some(endpoint) => l.endpoint == *endpoint,
-                None => l.name.as_deref() == Some(s.name.as_str()),
-            });
+            let found = match &s.endpoint {
+                Some(endpoint) => by_endpoint.get(endpoint.as_str()).copied(),
+                None => by_name.get(s.name.as_str()).copied(),
+            };
             if let Some(found) = found {
                 if s.endpoint.is_none() {
                     self.generation += 1;
@@ -395,7 +421,7 @@ impl LedgerData {
             }
         }
         self.deployments.retain(|endpoint, deployment| {
-            if endpoints.contains(endpoint.as_str()) {
+            if by_endpoint.contains_key(endpoint.as_str()) {
                 return true;
             }
             deployment.runs.retain(|_, run| {
@@ -413,9 +439,8 @@ impl LedgerData {
         // Older ledgers recorded the endpoint, run ID and ports but omitted
         // the session name. Recover it only from that exact live endpoint.
         for (endpoint, deployment) in &mut self.deployments {
-            let Some(name) = live
-                .iter()
-                .find(|row| &row.endpoint == endpoint)
+            let Some(name) = by_endpoint
+                .get(endpoint.as_str())
                 .and_then(|row| row.name.as_ref())
             else {
                 continue;
@@ -470,68 +495,126 @@ impl SessionLedger {
         }
     }
 
-    pub fn load(&self) -> Result<LedgerData> {
+    pub(crate) fn stamp(&self) -> DiskStamp {
+        DiskStamp::of_path(&self.path)
+    }
+
+    fn load_with_raw(&self) -> Result<(LedgerData, Option<Vec<u8>>, DiskStamp)> {
         let recovery = |kind, detail: &dyn std::fmt::Display| {
             Error::new(
                 kind,
                 format!("cost guard ledger recovery required: cannot read ledger.json ({detail})"),
             )
         };
-        match read_private_bounded(&self.path, MAX_STATE_BYTES) {
-            Ok(raw) => serde_json::from_slice(&raw).map_err(|e| recovery(ErrorKind::Parse, &e)),
+        match read_private_bounded_stamped(&self.path, MAX_STATE_BYTES) {
+            Ok((raw, stamp)) => {
+                let data =
+                    serde_json::from_slice(&raw).map_err(|e| recovery(ErrorKind::Parse, &e))?;
+                Ok((data, Some(raw), stamp))
+            }
             Err(e)
                 if e.kind() == io::ErrorKind::NotFound
                     && fs::symlink_metadata(&self.path)
                         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
             {
-                Ok(LedgerData::default())
+                Ok((LedgerData::default(), None, DiskStamp::Missing))
             }
             Err(e) => Err(recovery(ErrorKind::Io, &e)),
         }
     }
 
+    pub fn load(&self) -> Result<LedgerData> {
+        self.load_with_raw().map(|(data, _, _)| data)
+    }
+
+    pub(crate) fn load_stamped(&self) -> Result<(LedgerData, DiskStamp)> {
+        self.load_with_raw().map(|(data, _, stamp)| (data, stamp))
+    }
+
     pub fn save(&self, data: &LedgerData) -> Result<()> {
-        self.update(|current| {
-            let mut data = data.clone();
-            data.generation = data.generation.max(current.generation);
-            // Observation changes and pruning use update() against the locked ledger.
-            // A full save can also carry a snapshot taken before another process polled.
-            for (endpoint, observation) in std::mem::take(&mut current.observed_unmanaged) {
-                if data
-                    .observed_unmanaged
-                    .get(&endpoint)
-                    .is_none_or(|row| row.last_seen_secs <= observation.last_seen_secs)
-                {
-                    data.observed_unmanaged.insert(endpoint, observation);
-                }
+        #[derive(Serialize)]
+        struct MergedLedger<'a> {
+            sessions: &'a [TrackedSession],
+            hardware_rates: &'a BTreeMap<String, f64>,
+            generation: u64,
+            observed_unmanaged: BTreeMap<&'a str, &'a ObservedUnmanaged>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            rate_attribution: BTreeMap<&'a str, &'a RateAttribution>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            deployments: &'a BTreeMap<String, DeployEndpoint>,
+        }
+
+        let _lock = lock_file(&self.path.with_extension("lock"))?;
+        let (current, raw, _) = self.load_with_raw()?;
+        if raw.is_none() && *data == LedgerData::default() {
+            return Ok(());
+        }
+        let mut observed: BTreeMap<&str, &ObservedUnmanaged> = data
+            .observed_unmanaged
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        for (endpoint, obs) in &current.observed_unmanaged {
+            if observed
+                .get(endpoint.as_str())
+                .is_none_or(|row| row.last_seen_secs <= obs.last_seen_secs)
+            {
+                observed.insert(endpoint.as_str(), obs);
             }
-            for (account, attribution) in std::mem::take(&mut current.rate_attribution) {
-                if data
-                    .rate_attribution
-                    .get(&account)
-                    .is_none_or(|row| row.observed_at_secs <= attribution.observed_at_secs)
-                {
-                    data.rate_attribution.insert(account, attribution);
-                }
+        }
+        let mut attribution: BTreeMap<&str, &RateAttribution> = data
+            .rate_attribution
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        for (account, attr) in &current.rate_attribution {
+            if attribution
+                .get(account.as_str())
+                .is_none_or(|row| row.observed_at_secs <= attr.observed_at_secs)
+            {
+                attribution.insert(account.as_str(), attr);
             }
-            *current = data;
-            Ok(())
-        })
-        .map(|_| ())
+        }
+        let merged = MergedLedger {
+            sessions: &data.sessions,
+            hardware_rates: &data.hardware_rates,
+            generation: data.generation.max(current.generation),
+            observed_unmanaged: observed,
+            rate_attribution: attribution,
+            deployments: &data.deployments,
+        };
+        let encoded = serde_json::to_vec(&merged)?;
+        if raw.as_deref() != Some(encoded.as_slice()) {
+            write_atomic_private(&self.path, &encoded)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn update<T>(
         &self,
         change: impl FnOnce(&mut LedgerData) -> Result<T>,
-    ) -> Result<(T, LedgerData)> {
+    ) -> Result<(T, LedgerData, DiskStamp)> {
         let _lock = lock_file(&self.path.with_extension("lock"))?;
-        let mut data = self.load()?;
-        let previous = data.clone();
+        let (mut data, raw, initial_stamp) = self.load_with_raw()?;
+        let before_compact = match &raw {
+            Some(bytes) if !bytes.contains(&b'\n') => None,
+            Some(_) => Some(serde_json::to_vec(&data)?),
+            None => Some(serde_json::to_vec(&data)?),
+        };
         let result = change(&mut data)?;
-        if data != previous {
-            write_atomic_private(&self.path, &serde_json::to_vec_pretty(&data)?)?;
-        }
-        Ok((result, data))
+        let encoded = serde_json::to_vec(&data)?;
+        let unchanged = match (&raw, &before_compact) {
+            (Some(r), None) => r.as_slice() == encoded.as_slice(),
+            (_, Some(before)) => before.as_slice() == encoded.as_slice(),
+            _ => false,
+        };
+        let stamp = if !unchanged {
+            write_atomic_private(&self.path, &encoded)?;
+            self.stamp()
+        } else {
+            initial_stamp
+        };
+        Ok((result, data, stamp))
     }
 
     pub(crate) fn lock_endpoint(&self, endpoint: &str) -> Result<File> {
@@ -611,242 +694,12 @@ impl SessionLedger {
     }
 }
 
-const CLI_HISTORY_FILES: usize = 64;
-const CLI_HISTORY_TAIL_BYTES: u64 = 512 * 1024;
-const CLI_HISTORY_RECENT: Duration = Duration::from_secs(48 * 3600);
-
-pub(crate) struct CliHistoryStart {
-    pub(crate) started_at_secs: u64,
-    pub(crate) external_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CliHistoryEvent {
-    endpoint: Option<String>,
-    timestamp: String,
-    event_type: CliHistoryEventType,
-}
-
-#[derive(Deserialize)]
-enum CliHistoryEventType {
-    #[serde(rename = "session_created")]
-    Created,
-    #[serde(rename = "session_terminated", alias = "session_pruned")]
-    Terminated,
-}
-
-/// Recover only the last lifecycle event for each requested endpoint. The directory,
-/// file paths and raw history records stay local to this read-only scan.
-pub(crate) fn recover_cli_history<'a>(
-    directory: &Path,
-    endpoints: &BTreeSet<&'a str>,
-    now_secs: u64,
-) -> BTreeMap<&'a str, CliHistoryStart> {
-    let mut candidates = BinaryHeap::new();
-    let now = SystemTime::now();
-    if directory.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        if let Ok(entries) = directory.read_dir() {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().is_none_or(|ext| ext != "jsonl") {
-                    continue;
-                }
-                let Ok(metadata) = path.symlink_metadata() else {
-                    continue;
-                };
-                if !metadata.is_file() {
-                    continue;
-                }
-                let modified = metadata.modified().ok();
-                let recent = modified
-                    .and_then(|at| now.duration_since(at).ok())
-                    .is_some_and(|age| age <= CLI_HISTORY_RECENT);
-                candidates.push(Reverse((recent, modified, path)));
-                if candidates.len() > CLI_HISTORY_FILES {
-                    candidates.pop();
-                }
-            }
-        }
-    }
-
-    let mut latest = BTreeMap::new();
-    let mut tail = Vec::new();
-    for Reverse((_, _, path)) in candidates.into_sorted_vec() {
-        tail.clear();
-        let Some(truncated) = read_cli_history_tail(&path, &mut tail) else {
-            continue;
-        };
-        let mut in_file = BTreeMap::new();
-        let mut last_termination = None;
-        for line in tail
-            .split(|&byte| byte == b'\n')
-            .skip(usize::from(truncated))
-        {
-            let Ok(event) = serde_json::from_slice::<CliHistoryEvent>(line) else {
-                continue;
-            };
-            let Some(timestamp) = parse_history_timestamp(&event.timestamp) else {
-                continue;
-            };
-            if timestamp.0 > now_secs {
-                continue;
-            }
-            let terminated = matches!(event.event_type, CliHistoryEventType::Terminated);
-            let key = (timestamp, terminated);
-            if event.endpoint.is_none() && terminated {
-                last_termination = last_termination.max(Some((timestamp, true)));
-            }
-            let Some(&endpoint) = event.endpoint.as_deref().and_then(|ep| endpoints.get(ep)) else {
-                continue;
-            };
-            let latest = in_file.entry(endpoint).or_insert(key);
-            *latest = (*latest).max(key);
-        }
-        for (endpoint, mut key) in in_file {
-            if let Some(termination) = last_termination {
-                key = key.max(termination);
-            }
-            if latest
-                .get(endpoint)
-                .is_some_and(|(previous, _)| *previous >= key)
-            {
-                continue;
-            }
-            let (timestamp, terminated) = key;
-            let start = (!terminated).then(|| {
-                let name = path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                    .take(32)
-                    .collect::<String>();
-                CliHistoryStart {
-                    started_at_secs: timestamp.0,
-                    external_name: (!name.is_empty()).then_some(name),
-                }
-            });
-            latest.insert(endpoint, (key, start));
-        }
-    }
-    latest
-        .into_iter()
-        .filter_map(|(ep, (_, start))| start.map(|s| (ep, s)))
-        .collect()
-}
-
-fn read_cli_history_tail(path: &Path, tail: &mut Vec<u8>) -> Option<bool> {
-    let mut options = File::options();
-    options.read(true);
-    // Avoid following a symlink or blocking on a FIFO if the file is replaced
-    // between directory enumeration and open on the release platforms.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "linux")]
-        const FLAGS: i32 = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
-        #[cfg(target_os = "macos")]
-        const FLAGS: i32 = 0x0100 | 0x0004;
-        options.custom_flags(FLAGS);
-    }
-    if !path.symlink_metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut file = options.open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    let bytes = metadata.len().min(CLI_HISTORY_TAIL_BYTES);
-    file.seek(SeekFrom::Start(metadata.len() - bytes)).ok()?;
-    file.take(bytes).read_to_end(tail).ok()?;
-    Some(bytes < metadata.len())
-}
-
-/// Parse a CLI ISO-8601 timestamp. Keep fractional precision for event ordering.
-fn parse_history_timestamp(timestamp: &str) -> Option<(u64, u32)> {
-    fn digits(bytes: &[u8]) -> Option<i64> {
-        bytes.iter().try_fold(0, |n, b| {
-            b.is_ascii_digit().then(|| n * 10 + i64::from(b - b'0'))
-        })
-    }
-
-    let (date, rest) = timestamp.as_bytes().split_first_chunk::<19>()?;
-    if date[4] != b'-'
-        || date[7] != b'-'
-        || !matches!(date[10], b'T' | b't' | b' ')
-        || date[13] != b':'
-        || date[16] != b':'
-    {
-        return None;
-    }
-    let year = digits(&date[..4])?;
-    let month = usize::try_from(digits(&date[5..7])? - 1).ok()?;
-    let day = digits(&date[8..10])?;
-    let hour = digits(&date[11..13])?;
-    let minute = digits(&date[14..16])?;
-    let second = digits(&date[17..19])?;
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let months = [
-        31,
-        28 + i64::from(leap),
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if !(1..=*months.get(month)?).contains(&day) || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    let days_before_year = |year: i64| {
-        let y = year - 1;
-        y * 365 + y / 4 - y / 100 + y / 400
-    };
-    let days =
-        days_before_year(year) - days_before_year(1970) + months[..month].iter().sum::<i64>() + day
-            - 1;
-    let (nanos, zone) = if let Some(fraction) = rest.strip_prefix(b".") {
-        let length = fraction.iter().take_while(|b| b.is_ascii_digit()).count();
-        if length == 0 {
-            return None;
-        }
-        let precision = length.min(9);
-        let nanos = digits(&fraction[..precision])? as u32 * 10_u32.pow((9 - precision) as u32);
-        (nanos, &fraction[length..])
-    } else {
-        (0, rest)
-    };
-    let offset = match zone {
-        [b'Z' | b'z'] => 0,
-        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] | [sign @ (b'+' | b'-'), h1, h2, m1, m2] => {
-            let hours = digits(&[*h1, *h2])?;
-            let minutes = digits(&[*m1, *m2])?;
-            if hours > 23 || minutes > 59 {
-                return None;
-            }
-            let offset = hours * 3600 + minutes * 60;
-            if *sign == b'+' {
-                offset
-            } else {
-                -offset
-            }
-        }
-        _ => return None,
-    };
-    let secs = days * 86_400 + hour * 3600 + minute * 60 + second - offset;
-    Some((u64::try_from(secs).ok()?, nanos))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::history::{CLI_HISTORY_FILES, CLI_HISTORY_TAIL_BYTES};
     use super::*;
+    use std::io::{Seek, SeekFrom};
+    use std::time::{Duration, SystemTime};
 
     #[test]
     fn session_reconciliation_keeps_a_newer_registration_and_its_lease() {
@@ -883,7 +736,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let (_, preserved) = sampler
+        let (_, preserved, _) = sampler
             .update(|ledger| {
                 ledger.reconcile_sample("fixture", &[], 200, generation);
                 Ok(())
@@ -894,7 +747,7 @@ mod tests {
             .runs
             .contains_key("run-late"));
 
-        let (_, reconciled) = sampler
+        let (_, reconciled, _) = sampler
             .update(|ledger| {
                 ledger.reconcile_sample("fixture", &[], 201, preserved.generation);
                 Ok(())
