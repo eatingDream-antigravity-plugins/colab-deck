@@ -1,9 +1,9 @@
 use crate::error::{Error, ErrorKind, Result};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Cooperative cancellation token shared across provisioning, tunnels, and plugin runs.
@@ -108,306 +108,9 @@ pub fn tail(s: &str, max_bytes: usize) -> String {
     format!("…{}", &trimmed[idx..])
 }
 
-/// Remove literal secrets and common credential formats before exposing diagnostics.
-pub fn redact_secrets(input: &str, secrets: &[String]) -> String {
-    let mut redactor = DiagnosticRedactor::new(secrets);
-    input
-        .split_inclusive('\n')
-        .map(|line| redactor.line(line))
-        .collect()
-}
-
-// Separate diagnostic keywords in the binary string table as well as at runtime.
-const CREDENTIAL_FIELDS: &str = "access_token refresh_token id_token oauth_token \
-    runtime_proxy_token client_secret private_key api_key hf_token x-colab-runtime-proxy-token \
-    x-goog-colab-token proxy_token token authorization credentials adc_credentials \
-    oauth_credentials cookie set-cookie ";
-const TOKEN_PREFIXES: &str = "hf_ ya29. 1// ";
-
-enum SecretSpan {
-    Pem(String),
-    Value,
-    Quoted {
-        quote: char,
-        escaped: bool,
-    },
-    Container {
-        depth: usize,
-        quote: Option<char>,
-        escaped: bool,
-    },
-}
-
-pub(crate) struct DiagnosticRedactor<'a> {
-    secrets: &'a [String],
-    span: Option<SecretSpan>,
-}
-
-impl<'a> DiagnosticRedactor<'a> {
-    pub(crate) fn new(secrets: &'a [String]) -> Self {
-        Self {
-            secrets,
-            span: None,
-        }
-    }
-
-    pub(crate) fn line(&mut self, input: &str) -> String {
-        let line = input;
-        let lower = line.to_ascii_lowercase();
-        let mut cursor = 0;
-        let mut clean = String::with_capacity(line.len());
-        while cursor < line.len() {
-            let rest = &line[cursor..];
-            match self.span.take() {
-                Some(SecretSpan::Pem(end)) => {
-                    if let Some(i) = lower[cursor..].find(&end) {
-                        cursor += i + end.len();
-                    } else {
-                        self.span = Some(SecretSpan::Pem(end));
-                        break;
-                    }
-                }
-                Some(SecretSpan::Value) => {
-                    let value = rest.trim_start_matches([' ', '\t', '\r', '\n']);
-                    let start = line.len() - value.len();
-                    clean.push_str(&line[cursor..start]);
-                    cursor = start;
-                    if value.is_empty() {
-                        self.span = Some(SecretSpan::Value);
-                    } else if let Some((header_len, end)) = pem_header(&lower[start..]) {
-                        clean.push_str("***");
-                        cursor += header_len;
-                        self.span = Some(SecretSpan::Pem(end));
-                    } else if let Some(quote @ ('"' | '\'')) = value.chars().next() {
-                        clean.push(quote);
-                        clean.push_str("***");
-                        cursor += 1;
-                        self.span = Some(SecretSpan::Quoted {
-                            quote,
-                            escaped: false,
-                        });
-                    } else if value.starts_with(['{', '[']) {
-                        clean.push_str("***");
-                        self.span = Some(SecretSpan::Container {
-                            depth: 0,
-                            quote: None,
-                            escaped: false,
-                        });
-                    } else if let Some(scheme) = ["bearer", "basic"].into_iter().find(|scheme| {
-                        lower[start..].strip_prefix(scheme).is_some_and(|tail| {
-                            tail.starts_with(char::is_whitespace) || tail.is_empty()
-                        })
-                    }) {
-                        clean.push_str(&line[start..start + scheme.len()]);
-                        cursor += scheme.len();
-                        self.span = Some(SecretSpan::Value);
-                    } else {
-                        clean.push_str("***");
-                        let bytes = value.find(secret_delimiter).unwrap_or(value.len());
-                        cursor += if bytes == 0 {
-                            value.chars().next().unwrap().len_utf8()
-                        } else {
-                            bytes
-                        };
-                    }
-                }
-                Some(SecretSpan::Quoted { quote, mut escaped }) => {
-                    if let Some(end) = rest.char_indices().find_map(|(index, ch)| {
-                        if ch == quote && !escaped {
-                            return Some(index);
-                        }
-                        escaped = ch == '\\' && !escaped;
-                        None
-                    }) {
-                        clean.push(quote);
-                        cursor += end + 1;
-                    } else {
-                        self.span = Some(SecretSpan::Quoted { quote, escaped });
-                        break;
-                    }
-                }
-                Some(SecretSpan::Container {
-                    mut depth,
-                    mut quote,
-                    mut escaped,
-                }) => {
-                    let end = rest.char_indices().find_map(|(index, ch)| {
-                        if let Some(delimiter) = quote {
-                            if ch == delimiter && !escaped {
-                                quote = None;
-                            }
-                            escaped = ch == '\\' && !escaped;
-                        } else {
-                            match ch {
-                                '\'' | '"' => quote = Some(ch),
-                                '[' | '{' => depth += 1,
-                                ']' | '}' if depth <= 1 => return Some(index),
-                                ']' | '}' => depth -= 1,
-                                _ => {}
-                            }
-                        }
-                        None
-                    });
-                    if let Some(end) = end {
-                        cursor += end + 1;
-                    } else {
-                        self.span = Some(SecretSpan::Container {
-                            depth,
-                            quote,
-                            escaped,
-                        });
-                        break;
-                    }
-                }
-                None => {
-                    let mut next = None;
-                    let mut select = |start, end, span| {
-                        if next.as_ref().is_none_or(|(first, _, _)| start < *first) {
-                            next = Some((start, end, span));
-                        }
-                    };
-                    for (offset, _) in lower[cursor..].match_indices("-----begin ") {
-                        let start = cursor + offset;
-                        if let Some((len, footer)) = pem_header(&lower[start..]) {
-                            select(start, start + len, Some(SecretSpan::Pem(footer)));
-                            break;
-                        }
-                    }
-                    for (offset, _) in lower[cursor..].match_indices("bearer") {
-                        let index = cursor + offset;
-                        let start = index + "bearer".len();
-                        if !lower[..index].ends_with(char::is_alphanumeric)
-                            && lower[start..].starts_with(char::is_whitespace)
-                        {
-                            select(start, start, Some(SecretSpan::Value));
-                            break;
-                        }
-                    }
-                    for marker in TOKEN_PREFIXES.split_ascii_whitespace() {
-                        for (offset, _) in lower[cursor..].match_indices(marker) {
-                            let start = cursor + offset;
-                            let len = line[start..]
-                                .find(secret_delimiter)
-                                .unwrap_or(line.len() - start);
-                            if marker != "hf_"
-                                || line[start + 3..]
-                                    .bytes()
-                                    .take_while(u8::is_ascii_alphanumeric)
-                                    .count()
-                                    >= 12
-                            {
-                                select(start, start + len, None);
-                                break;
-                            }
-                        }
-                    }
-                    for field in CREDENTIAL_FIELDS.split_ascii_whitespace() {
-                        for (offset, _) in lower[cursor..].match_indices(field) {
-                            let start = cursor + offset;
-                            if lower[..start]
-                                .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                            {
-                                continue;
-                            }
-                            let after = &line[start + field.len()..];
-                            let Some(value) = after
-                                .trim_start_matches(['"', '\'', ' ', '\t', '\\'])
-                                .strip_prefix([':', '='])
-                            else {
-                                continue;
-                            };
-                            let position = line.len() - value.len();
-                            select(position, position, Some(SecretSpan::Value));
-                            break;
-                        }
-                    }
-                    let Some((start, end, span)) = next else {
-                        clean.push_str(rest);
-                        break;
-                    };
-                    clean.push_str(&line[cursor..start]);
-                    if span.is_none() || matches!(span, Some(SecretSpan::Pem(_))) {
-                        clean.push_str("***");
-                    }
-                    self.span = span;
-                    cursor = end;
-                }
-            }
-        }
-        for secret in self.secrets.iter().flat_map(|secret| secret.lines()) {
-            if !secret.trim().is_empty() {
-                clean = clean.replace(secret, "***");
-            }
-        }
-        clean
-    }
-}
-
-fn secret_delimiter(c: char) -> bool {
-    c.is_whitespace() || "\"'&,;<>])}\\\\\u{60}".contains(c)
-}
-
-fn pem_header(input: &str) -> Option<(usize, String)> {
-    let prefix = "-----begin ";
-    let rest = input.strip_prefix(prefix)?;
-    let (label, _) = rest.split_once("-----")?;
-    (!label.is_empty()
-        && label
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b" -".contains(&c)))
-    .then(|| {
-        (
-            prefix.len() + label.len() + 5,
-            format!("-----end {label}-----"),
-        )
-    })
-}
-
-pub fn redact_json(value: &mut serde_json::Value, secrets: &[String]) {
-    use serde_json::Value;
-    match value {
-        Value::String(s) => *s = redact_secrets(s, secrets),
-        Value::Array(arr) => {
-            let mut redactor = DiagnosticRedactor::new(secrets);
-            for value in arr {
-                if let Value::String(line) = value {
-                    *line = line
-                        .split_inclusive('\n')
-                        .map(|line| redactor.line(line))
-                        .collect();
-                } else {
-                    redactor = DiagnosticRedactor::new(secrets);
-                    redact_json(value, secrets);
-                }
-            }
-        }
-        Value::Object(map) => {
-            for (key, mut val) in std::mem::take(map) {
-                let field = key.to_ascii_lowercase().replace('-', "_");
-                if matches!(
-                    field.as_str(),
-                    "token"
-                        | "authorization"
-                        | "cookie"
-                        | "set_cookie"
-                        | "client_secret"
-                        | "private_key"
-                        | "api_key"
-                        | "credentials"
-                        | "adc_credentials"
-                        | "oauth_credentials"
-                ) || field.ends_with("_token")
-                {
-                    val = Value::String("***".into());
-                } else {
-                    redact_json(&mut val, secrets);
-                }
-                map.insert(redact_secrets(&key, secrets), val);
-            }
-        }
-        _ => {}
-    }
-}
+mod redact;
+pub use redact::{redact_json, redact_secrets};
+pub(crate) use redact::{value_contains_literal, DiagnosticRedactor};
 
 /// Standard RFC 4648 Base64 encoder (zero dependencies).
 pub fn b64_encode(bytes: &[u8]) -> String {
@@ -457,9 +160,68 @@ fn current_euid() -> u32 {
     unsafe { geteuid() }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) modified: SystemTime,
+    pub(crate) len: u64,
+    #[cfg(unix)]
+    pub(crate) identity: (u64, u64, i64, i64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiskStamp {
+    Missing,
+    Regular(FileStamp),
+    Irregular,
+}
+
+impl DiskStamp {
+    pub(crate) fn of_path(path: &Path) -> Self {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                FileStamp::from_meta(&meta).map_or(Self::Irregular, Self::Regular)
+            }
+            Ok(_) => Self::Irregular,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::Missing,
+            Err(_) => Self::Irregular,
+        }
+    }
+}
+
+impl FileStamp {
+    pub(crate) fn from_meta(meta: &Metadata) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            modified: meta.modified()?,
+            len: meta.len(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
 fn is_temp_root(path: &Path) -> bool {
     let tmp = std::env::temp_dir();
-    path == tmp || path.canonicalize().ok() == tmp.canonicalize().ok()
+    if path == tmp {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        static TMP_ID: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+        let tmp_id = *TMP_ID.get_or_init(|| fs::metadata(&tmp).ok().map(|m| (m.dev(), m.ino())));
+        if let (Some(want), Ok(meta)) = (tmp_id, fs::symlink_metadata(path)) {
+            return (meta.dev(), meta.ino()) == want;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        static TMP_CANON: OnceLock<Option<PathBuf>> = OnceLock::new();
+        let canon = TMP_CANON.get_or_init(|| tmp.canonicalize().ok());
+        canon.is_some() && path.canonicalize().ok().as_ref() == canon.as_ref()
+    }
 }
 
 fn harden_existing_dir(path: &Path) -> Result<()> {
@@ -568,10 +330,14 @@ pub fn open_private_nofollow(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Read a regular file (without following symlinks) up to `max_bytes`.
-pub fn read_private_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+/// Read a regular file (without following symlinks) up to `max_bytes`, returning its fd-atomic `DiskStamp`.
+pub(crate) fn read_private_bounded_stamped(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<(Vec<u8>, DiskStamp)> {
     let file = open_private_nofollow(path)?;
     let meta = file.metadata()?;
+    let stamp = FileStamp::from_meta(&meta).map_or(DiskStamp::Irregular, DiskStamp::Regular);
     if meta.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -586,7 +352,12 @@ pub fn read_private_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> 
             format!("file exceeds {max_bytes} bytes"),
         ));
     }
-    Ok(buf)
+    Ok((buf, stamp))
+}
+
+/// Read a regular file (without following symlinks) up to `max_bytes`.
+pub fn read_private_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    read_private_bounded_stamped(path, max_bytes).map(|(buf, _)| buf)
 }
 
 /// Read a UTF-8 regular file (without following symlinks) up to `max_bytes`.
@@ -730,20 +501,55 @@ impl Drop for PrivateDir {
     }
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 /// Atomically write a file with owner-only (`0600`) permissions on Unix.
 pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<()> {
-    let tmp = PrivateDir::new(path.parent().unwrap_or(Path::new(".")), "write")?;
-    let staged = tmp.path().join("data");
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let pid = std::process::id();
+    let mut created_dir = false;
+    loop {
+        let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let staged = parent.join(format!(".cmcp-w-{pid}-{seq}.tmp"));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+            #[cfg(target_os = "linux")]
+            options.custom_flags(0o400000); // O_NOFOLLOW
+            #[cfg(target_os = "macos")]
+            options.custom_flags(0x0100); // O_NOFOLLOW
+        }
+        match options.open(&staged) {
+            Ok(mut file) => {
+                let mut guard = TempFileGuard(Some(staged));
+                file.write_all(content)?;
+                drop(file);
+                fs::rename(guard.0.as_ref().unwrap(), path)?;
+                guard.0 = None;
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !created_dir => {
+                ensure_private_dir(parent)?;
+                created_dir = true;
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
-    options.open(&staged)?.write_all(content)?;
-    fs::rename(staged, path)?;
-    Ok(())
 }
 
 /// Percent-encode a query parameter value (RFC 3986 unreserved chars preserved).

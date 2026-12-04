@@ -5,8 +5,8 @@
 
 use crate::error::{Error, Result};
 use crate::util::{
-    ensure_private_dir, lock_file, read_private_bounded, read_private_bounded_string,
-    write_atomic_private, MAX_STATE_BYTES,
+    ensure_private_dir, lock_file, read_private_bounded_stamped, read_private_bounded_string,
+    write_atomic_private, DiskStamp, MAX_STATE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -418,12 +418,52 @@ impl SettingsStore {
         }
     }
 
+    pub(crate) fn disk_stamp(&self) -> DiskStamp {
+        DiskStamp::of_path(&self.path)
+    }
+
+    pub(crate) fn reload_if_changed_stamped(
+        &self,
+        last_stamp: &mut DiskStamp,
+    ) -> Result<Option<Settings>> {
+        let current = self.disk_stamp();
+        if current == DiskStamp::Irregular {
+            *last_stamp = DiskStamp::Irregular;
+            return Err(Error::invalid(
+                "settings",
+                "settings.json must be a regular file",
+            ));
+        }
+        if current == *last_stamp {
+            return Ok(None);
+        }
+        if current == DiskStamp::Missing {
+            *last_stamp = DiskStamp::Missing;
+            return Ok(Some(Settings::default()));
+        }
+        match self.load_current_stamped() {
+            Ok((settings, fd_stamp)) => {
+                *last_stamp = fd_stamp;
+                Ok(Some(settings))
+            }
+            Err(err) => {
+                *last_stamp = self.disk_stamp();
+                Err(err)
+            }
+        }
+    }
+
     pub fn save(&self, settings: &Settings) -> Result<()> {
+        self.save_stamped(settings).map(|_| ())
+    }
+
+    pub(crate) fn save_stamped(&self, settings: &Settings) -> Result<DiskStamp> {
         if let Some(parent) = self.path.parent() {
             ensure_private_dir(parent)?;
         }
         let _guard = lock_file(&self.lock_path)?;
-        self.save_locked(settings)
+        self.save_locked(settings)?;
+        Ok(self.disk_stamp())
     }
 
     pub fn apply_patch(&self, patch: SettingsPatch) -> Result<Settings> {
@@ -443,9 +483,16 @@ impl SettingsStore {
     }
 
     pub(crate) fn load_current(&self) -> Result<Settings> {
-        let settings = match read_private_bounded(&self.path, MAX_STATE_BYTES) {
-            Ok(raw) => serde_json::from_slice::<Settings>(&raw)
-                .map_err(|_| Error::invalid("settings", "cannot parse settings.json"))?,
+        self.load_current_stamped().map(|(s, _)| s)
+    }
+
+    pub(crate) fn load_current_stamped(&self) -> Result<(Settings, DiskStamp)> {
+        let (settings, stamp) = match read_private_bounded_stamped(&self.path, MAX_STATE_BYTES) {
+            Ok((raw, stamp)) => (
+                serde_json::from_slice::<Settings>(&raw)
+                    .map_err(|_| Error::invalid("settings", "cannot parse settings.json"))?,
+                stamp,
+            ),
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
                     && self
@@ -453,12 +500,12 @@ impl SettingsStore {
                         .symlink_metadata()
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
             {
-                Settings::default()
+                (Settings::default(), DiskStamp::Missing)
             }
             Err(_) => return Err(Error::invalid("settings", "cannot read settings.json")),
         };
         settings.defaults.validate()?;
-        Ok(settings)
+        Ok((settings, stamp))
     }
 }
 

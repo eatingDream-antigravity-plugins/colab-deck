@@ -4,6 +4,7 @@ pub mod error;
 pub mod guard;
 pub mod hf;
 pub mod host;
+pub(crate) mod kit;
 pub mod mcp;
 pub mod mock;
 pub mod plugins;

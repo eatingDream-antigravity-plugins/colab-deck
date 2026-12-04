@@ -587,3 +587,179 @@ test("mountColabView embedded mode mounts .cb-scope[data-embedded], omits standa
   view.destroy();
   assert.equal(root.children.length, 0);
 });
+
+test("I5 PBT: randomized HostRpcGate + SingleFlightPoller interleavings preserve inFlight<=1, action priority, and queued force", async () => {
+  // Deterministic xorshift32 PRNG
+  let seed = 0x51a7_c0de >>> 0;
+  const nextU32 = (): number => {
+    seed ^= (seed << 13) >>> 0;
+    seed ^= seed >>> 17;
+    seed ^= (seed << 5) >>> 0;
+    return seed >>> 0;
+  };
+  const rand = (n: number): number => nextU32() % n;
+
+  const TRIALS = 160;
+  let totalSteps = 0;
+  let totalActions = 0;
+  let totalPolls = 0;
+  let totalErrors = 0;
+
+  for (let trial = 0; trial < TRIALS; trial += 1) {
+    const gate = createHostRpcGate();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let settled = 0;
+    const pendingResolvers: Array<{ kind: "action" | "poll"; finish: () => void }> = [];
+    const startedKinds: Array<"action" | "poll:false" | "poll:true"> = [];
+    let activeActions = 0;
+    let activePolls = 0;
+
+    const poller = createSingleFlightPoller(
+      async (force) => {
+        inFlight += 1;
+        activePolls += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        assert.equal(inFlight, 1, `trial ${trial}: poll overlapped (inFlight=${inFlight})`);
+        assert.equal(gate.inFlightCount(), 1, `trial ${trial}: gate inFlight mismatch`);
+        startedKinds.push(force ? "poll:true" : "poll:false");
+        totalPolls += 1;
+        const shouldFail = rand(7) === 0;
+        await new Promise<void>((resolve, reject) => {
+          pendingResolvers.push({
+            kind: "poll",
+            finish: () => {
+              inFlight -= 1;
+              activePolls -= 1;
+              if (shouldFail) {
+                totalErrors += 1;
+                reject(new Error("simulated poll err"));
+              } else {
+                resolve();
+              }
+            },
+          });
+        });
+      },
+      () => {
+        settled += 1;
+      },
+      gate
+    );
+
+    const promises: Array<Promise<unknown>> = [];
+    const steps = 12 + rand(20);
+    for (let step = 0; step < steps; step += 1) {
+      totalSteps += 1;
+      const op = rand(5);
+      if (op === 0) {
+        promises.push(poller.trigger(false).catch(() => {}));
+      } else if (op === 1) {
+        promises.push(poller.trigger(true).catch(() => {}));
+      } else if (op === 2) {
+        promises.push(
+          gate
+            .runAction(async () => {
+              inFlight += 1;
+              activeActions += 1;
+              maxInFlight = Math.max(maxInFlight, inFlight);
+              assert.equal(inFlight, 1, `trial ${trial}: action overlapped (inFlight=${inFlight})`);
+              assert.equal(gate.inFlightCount(), 1);
+              startedKinds.push("action");
+              totalActions += 1;
+              const shouldFail = rand(6) === 0;
+              await new Promise<void>((resolve, reject) => {
+                pendingResolvers.push({
+                  kind: "action",
+                  finish: () => {
+                    inFlight -= 1;
+                    activeActions -= 1;
+                    if (shouldFail) {
+                      totalErrors += 1;
+                      reject(new Error("simulated action err"));
+                    } else {
+                      resolve();
+                    }
+                  },
+                });
+              });
+            })
+            .catch(() => {})
+        );
+      } else if (pendingResolvers.length > 0) {
+        // Complete the currently running RPC and yield microtasks
+        assert.equal(pendingResolvers.length, 1, `trial ${trial}: >1 concurrent resolver`);
+        pendingResolvers.shift()!.finish();
+        await new Promise<void>((r) => setTimeout(r, 0));
+      }
+      assert.ok(inFlight <= 1, `trial ${trial} step ${step}: inFlight=${inFlight}`);
+      assert.ok(activeActions + activePolls <= 1);
+    }
+
+    // Drain all remaining queued RPCs (including queued forced poll replays)
+    let guard = 0;
+    while (pendingResolvers.length > 0 || gate.isBusy() || poller.isBusy()) {
+      guard += 1;
+      assert.ok(guard < 500, `trial ${trial}: deadlock draining RPC gate`);
+      if (pendingResolvers.length > 0) {
+        assert.equal(pendingResolvers.length, 1);
+        pendingResolvers.shift()!.finish();
+      }
+      await new Promise<void>((r) => setTimeout(r, 0));
+    }
+    await Promise.allSettled(promises);
+    assert.equal(maxInFlight <= 1, true, `trial ${trial}: maxInFlight=${maxInFlight}`);
+    assert.equal(inFlight, 0);
+    assert.equal(gate.isBusy(), false);
+    assert.equal(poller.isBusy(), false);
+    assert.equal(poller.hasQueuedForce(), false);
+    assert.ok(settled >= 0);
+  }
+  assert.ok(totalSteps >= 2000 && totalActions > 100 && totalPolls > 100 && totalErrors > 20);
+});
+
+test("B15 PBT: WAI-ARIA radiogroup navigation preserves wrap-around, disabled-skip, and single roving tabindex", () => {
+  let seed = 0x15b1_a11e >>> 0;
+  const nextU32 = (): number => {
+    seed ^= (seed << 13) >>> 0;
+    seed ^= seed >>> 17;
+    seed ^= (seed << 5) >>> 0;
+    return seed >>> 0;
+  };
+  const keys = ["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp", "Home", "End", "Tab", "Enter"];
+
+  for (let trial = 0; trial < 120; trial += 1) {
+    const len = 2 + (nextU32() % 5);
+    const radios = Array.from({ length: len }, (_, i) => {
+      const attrs = new Map<string, string>();
+      return {
+        idx: i,
+        disabled: i > 0 && nextU32() % 4 === 0,
+        attrs,
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+        focus() {},
+        click() {},
+      };
+    });
+    let active = radios.find((r) => !r.disabled)!.idx;
+    syncRadioGroup(radios, (r) => r.idx === active);
+
+    for (let step = 0; step < 15; step += 1) {
+      const key = keys[nextU32() % keys.length];
+      const mod = nextU32() % 10 === 0;
+      const cur = radios[active];
+      const next = nextRadioOption(radios, { key, target: cur, altKey: mod });
+      if (mod || key === "Tab" || key === "Enter") {
+        assert.equal(next, null);
+      } else {
+        assert.ok(next && !next.disabled, `trial ${trial}: must select enabled radio for ${key}`);
+        active = next.idx;
+        syncRadioGroup(radios, (r) => r.idx === active);
+      }
+      const tabZero = radios.filter((r) => r.getAttribute("tabindex") === "0");
+      assert.equal(tabZero.length, 1, "roving tabindex must keep exactly one tabindex=0");
+      assert.equal(tabZero[0].idx, active);
+    }
+  }
+});

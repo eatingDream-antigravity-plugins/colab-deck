@@ -8,7 +8,8 @@
 use crate::error::{Error, ErrorKind, Result};
 use crate::settings::AuthMode;
 use crate::util::{
-    ensure_private_dir, now_secs, read_private_bounded, write_atomic_private, MAX_STATE_BYTES,
+    ensure_private_dir, now_secs, read_private_bounded_stamped, write_atomic_private, DiskStamp,
+    MAX_STATE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -150,14 +151,18 @@ impl AccountStore {
     }
 
     pub fn load(&self) -> Result<AccountRegistry> {
+        self.load_stamped().map(|(reg, _)| reg)
+    }
+
+    pub(crate) fn load_stamped(&self) -> Result<(AccountRegistry, DiskStamp)> {
         let recovery = |kind| {
             Error::new(
                 kind,
                 "accounts registry degraded; cannot read accounts.json",
             )
         };
-        match read_private_bounded(&self.path, MAX_STATE_BYTES) {
-            Ok(raw) => {
+        match read_private_bounded_stamped(&self.path, MAX_STATE_BYTES) {
+            Ok((raw, stamp)) => {
                 let registry: AccountRegistry =
                     serde_json::from_slice(&raw).map_err(|_| recovery(ErrorKind::Parse))?;
                 if registry.active().is_none()
@@ -174,14 +179,14 @@ impl AccountStore {
                 {
                     return Err(recovery(ErrorKind::Parse));
                 }
-                Ok(registry)
+                Ok((registry, stamp))
             }
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
                     && fs::symlink_metadata(&self.path)
                         .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
             {
-                Ok(AccountRegistry::default_with_adc())
+                Ok((AccountRegistry::default_with_adc(), DiskStamp::Missing))
             }
             Err(_) => Err(recovery(ErrorKind::Io)),
         }
@@ -191,11 +196,20 @@ impl AccountStore {
         self.path.symlink_metadata().is_ok()
     }
 
+    pub(crate) fn stamp(&self) -> DiskStamp {
+        DiskStamp::of_path(&self.path)
+    }
+
     pub fn save(&self, reg: &AccountRegistry) -> Result<()> {
+        self.save_stamped(reg).map(|_| ())
+    }
+
+    pub(crate) fn save_stamped(&self, reg: &AccountRegistry) -> Result<DiskStamp> {
         self.load()?;
         ensure_private_dir(&self.data_dir)?;
         let bytes = serde_json::to_vec_pretty(reg)?;
-        write_atomic_private(&self.path, &bytes)
+        write_atomic_private(&self.path, &bytes)?;
+        Ok(self.stamp())
     }
 
     pub fn upsert(&self, profile: AccountProfile, activate: bool) -> Result<AccountRegistry> {
