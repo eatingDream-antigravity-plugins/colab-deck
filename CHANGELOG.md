@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.4](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.4.3...v0.4.4) (2026-12-04)
+
+
+### Documentation
+
+* prune restated file map from AGENTS.md ([#55](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/55)) ([45d4bb1](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/45d4bb14d3664700f92282e61295fa0f01127023))
+
 ## [0.4.3](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.4.2...v0.4.3) (2026-12-04)
 
 
