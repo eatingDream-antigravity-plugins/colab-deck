@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.3](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.4.2...v0.4.3) (2026-12-04)
+
+
+### Performance Improvements
+
+* **coordinator:** modularize runtime, add incremental snapshot projection, and harden invariants ([#53](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/53)) ([7c76d30](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/7c76d30b27b28ef143057bf70cb7a53fbd516246))
+
 ## [0.4.2](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.4.1...v0.4.2) (2026-12-03)
 
 
