@@ -148,6 +148,13 @@ impl ColabCoordinator {
                         .or_default();
                     }
                 }
+                for run in &state.ledger(mode).code_runs {
+                    keys.entry(AccountKey {
+                        mode,
+                        id: run.account_id.clone(),
+                    })
+                    .or_default();
+                }
             }
             keys
         };
@@ -423,6 +430,7 @@ impl ColabCoordinator {
             state.samples.insert(key.clone(), Versioned::new(sample));
         }
         self.restore_deploys();
+        self.restore_code_runs();
         self.sync_completed_leases();
         self.publish();
         for target in stops {
@@ -436,6 +444,7 @@ impl ColabCoordinator {
         }
         if sessions_ok && key.mode == BackendMode::Real {
             self.check_recovered_deploys(context, now);
+            self.check_recovered_code_runs(context);
         }
         refresh_error.map_or(Ok(()), Err)
     }

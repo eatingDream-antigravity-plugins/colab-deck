@@ -149,7 +149,8 @@ impl ColabCoordinator {
         let real_guard_enabled = settings.backend_mode == BackendMode::Real
             || real_ledger_error.is_some()
             || real_ledger.sessions.iter().any(TrackedSession::is_active)
-            || !real_ledger.deployments.is_empty();
+            || !real_ledger.deployments.is_empty()
+            || !real_ledger.code_runs.is_empty();
         let mock_accounts = if accounts.active().is_some() {
             accounts.clone()
         } else {
@@ -242,6 +243,7 @@ impl ColabCoordinator {
             shutdown: CancelToken::new(),
         });
         coord.restore_deploys();
+        coord.restore_code_runs();
         coord.publish();
         coord.schedule_active(false);
         coord.guard_tick();

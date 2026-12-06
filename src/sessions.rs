@@ -217,6 +217,23 @@ pub struct LedgerData {
     pub rate_attribution: BTreeMap<String, RateAttribution>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deployments: BTreeMap<String, DeployEndpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_runs: Vec<PersistedCodeRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedCodeRun {
+    pub exec_id: String,
+    pub account_id: String,
+    pub session: String,
+    pub endpoint: String,
+    pub language: String,
+    pub code_bytes: usize,
+    pub started_at_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_file: Option<String>,
+    #[serde(default)]
+    pub cancel_requested: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -596,6 +613,8 @@ impl SessionLedger {
             rate_attribution: BTreeMap<&'a str, &'a RateAttribution>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             deployments: &'a BTreeMap<String, DeployEndpoint>,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            code_runs: &'a [PersistedCodeRun],
         }
 
         let _lock = lock_file(&self.path.with_extension("lock"))?;
@@ -637,6 +656,7 @@ impl SessionLedger {
             observed_unmanaged: observed,
             rate_attribution: attribution,
             deployments: &data.deployments,
+            code_runs: &data.code_runs,
         };
         let encoded = serde_json::to_vec(&merged)?;
         if raw.as_deref() != Some(encoded.as_slice()) {
@@ -940,5 +960,54 @@ mod tests {
             meta.had_secrets,
             "legacy persisted deploy metadata without had_secrets must default to true (CWE-532)"
         );
+    }
+
+    #[test]
+    fn persisted_code_runs_serde_roundtrip_is_backward_compatible() {
+        // Legacy ledger without `code_runs` deserializes cleanly.
+        let legacy: LedgerData =
+            serde_json::from_str(r#"{"sessions":[],"hardware_rates":{}}"#).unwrap();
+        assert!(legacy.code_runs.is_empty());
+        let encoded_empty = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !encoded_empty.contains("code_runs"),
+            "empty code_runs must be omitted from serialized ledger"
+        );
+
+        // Legacy entry without optional `output_file` / `cancel_requested` defaults safely.
+        let minimal: PersistedCodeRun = serde_json::from_value(serde_json::json!({
+            "exec_id": "exec-1-2",
+            "account_id": "adc",
+            "session": "c-g4-train",
+            "endpoint": "m-s-demo",
+            "language": "bash",
+            "code_bytes": 18,
+            "started_at_secs": 1700000100_u64
+        }))
+        .unwrap();
+        assert_eq!(minimal.output_file, None);
+        assert!(!minimal.cancel_requested);
+
+        // Full roundtrip through SessionLedger::save + load preserves code_runs.
+        let root = PrivateDir::new(&std::env::temp_dir(), "ledger-code-runs").unwrap();
+        let store = SessionLedger::new(root.path());
+        let mut ledger = LedgerData::default();
+        let full = PersistedCodeRun {
+            exec_id: "exec-9-1".into(),
+            account_id: "adc".into(),
+            session: "c-g4-train".into(),
+            endpoint: "m-s-ep1".into(),
+            language: "python".into(),
+            code_bytes: 42,
+            started_at_secs: 1700000200,
+            output_file: Some("/root/.colab-mcp/code/exec-9-1/output.log".into()),
+            cancel_requested: true,
+        };
+        ledger.code_runs.push(minimal.clone());
+        ledger.code_runs.push(full.clone());
+        store.save(&ledger).unwrap();
+
+        let reloaded = store.load().unwrap();
+        assert_eq!(reloaded.code_runs, vec![minimal, full]);
     }
 }

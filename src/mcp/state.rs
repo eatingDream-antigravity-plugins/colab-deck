@@ -192,6 +192,8 @@ pub(super) struct ManagedCodeRun {
     pub(super) info: CodeRunInfo,
     pub(super) cancel: CancelToken,
     pub(super) worker_active: bool,
+    pub(super) needs_recovery_check: bool,
+    pub(super) output_offset: u64,
 }
 
 impl ManagedRun {

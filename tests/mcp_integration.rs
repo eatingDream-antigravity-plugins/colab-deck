@@ -2641,3 +2641,143 @@ fn preview_guard_orphan_stop_preview_and_plugin_script_fingerprint() {
 
     coord.shutdown();
 }
+
+#[test]
+fn persisted_code_runs_restore_after_restart_count_toward_limit_and_remain_cancellable() {
+    use colab_mcp::accounts::ADC_ACCOUNT_ID;
+    use colab_mcp::code_exec::RUNNING_CODE_LIMIT;
+    use colab_mcp::sessions::{LedgerData, PersistedCodeRun, SessionLedger};
+
+    let dir = PrivateDir::new(&std::env::temp_dir(), "mcp-code-exec-durable").unwrap();
+    let store = SessionLedger::new(dir.path());
+    let mut ledger = LedgerData::default();
+    for i in 0..RUNNING_CODE_LIMIT {
+        ledger.code_runs.push(PersistedCodeRun {
+            exec_id: format!("exec-restart-{i}"),
+            account_id: ADC_ACCOUNT_ID.into(),
+            session: "c-g4-train".into(),
+            endpoint: "m-s-real-ep1".into(),
+            language: if i % 2 == 0 {
+                "bash".into()
+            } else {
+                "python".into()
+            },
+            code_bytes: 32 + i,
+            started_at_secs: 1_700_000_000 + i as u64,
+            output_file: Some(format!("/root/.colab-mcp/code/exec-restart-{i}/output.log")),
+            cancel_requested: false,
+        });
+    }
+    store.save(&ledger).unwrap();
+
+    // 1. Fresh coordinator restores persisted runs in real mode.
+    let coord = ColabCoordinator::with_host(dir.path().to_path_buf(), Some(false), Host::denied());
+    let html = HtmlLoader::new(None);
+    let mut conn = Connection::default();
+    let _ = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        0,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "clientInfo": {"name": "fixture", "version": "0"},
+            "capabilities": {}
+        }),
+    );
+    let _ = handle_rpc(
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        &mut conn,
+        &coord,
+        &html,
+    );
+
+    let listed = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        1,
+        "tools/call",
+        json!({
+            "name": "colab_session_action",
+            "arguments": { "action": "get_exec" }
+        }),
+    );
+    assert_eq!(listed["result"]["isError"], false);
+    let runs = listed["result"]["structuredContent"]["code_runs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(runs.len(), RUNNING_CODE_LIMIT);
+    assert!(runs.iter().all(|r| r["state"] == "running"));
+
+    // 2. Restored unconfirmed runs stay counted toward RUNNING_CODE_LIMIT.
+    let over_limit = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        2,
+        "tools/call",
+        json!({
+            "name": "colab_session_action",
+            "arguments": {
+                "action": "exec",
+                "session": "c-g4-train",
+                "language": "python",
+                "code": "print('too many')"
+            }
+        }),
+    );
+    assert_eq!(over_limit["result"]["isError"], true);
+    assert!(
+        over_limit["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("code runs are already active"),
+        "expected RUNNING_CODE_LIMIT enforcement, got: {over_limit}"
+    );
+
+    // 3. Restored workerless run is cancellable via cancel_exec and persists cancel_requested.
+    let cancelled = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        3,
+        "tools/call",
+        json!({
+            "name": "colab_session_action",
+            "arguments": { "action": "cancel_exec", "exec_id": "exec-restart-0" }
+        }),
+    );
+    assert_eq!(cancelled["result"]["isError"], false);
+    assert_eq!(cancelled["result"]["structuredContent"]["cancelled"], true);
+
+    // Wait briefly for the spawned cancel worker to hit Host::denied() and suspend cleanly.
+    thread::sleep(Duration::from_millis(80));
+    let persisted_after = store.load().unwrap();
+    let entry = persisted_after
+        .code_runs
+        .iter()
+        .find(|r| r.exec_id == "exec-restart-0")
+        .expect("unconfirmed cancel must not silently drop the ledger entry");
+    assert!(
+        entry.cancel_requested,
+        "cancel_requested must be persisted in ledger.json"
+    );
+    assert_eq!(
+        coord.get_code_exec("exec-restart-0").unwrap().state,
+        "running"
+    );
+    coord.shutdown();
+
+    // 4. Restarting again preserves the pending cancellation in the restored run.
+    let coord2 = ColabCoordinator::with_host(dir.path().to_path_buf(), Some(false), Host::denied());
+    let restored = coord2.get_code_exec("exec-restart-0").unwrap();
+    assert_eq!(restored.state, "running");
+    assert!(restored
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("Cancellation pending"));
+    coord2.shutdown();
+}
