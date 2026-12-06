@@ -99,8 +99,8 @@ pub struct CodePoll {
 
 const PROC_HELPERS: &str = r#"def _cmcp_stat(pid):
     try:
-        with open("/proc/%d/stat" % pid) as fh:
-            return fh.read().rsplit(")", 1)[1].split()
+        with open("/proc/%d/stat" % pid, "rb") as fh:
+            return fh.read().rsplit(b")", 1)[1].decode("ascii", "replace").split()
     except Exception:
         return None
 def _cmcp_meta(d):
@@ -110,17 +110,28 @@ def _cmcp_meta(d):
         pid = m.get("pid")
         pgid = m.get("pgid", pid)
         start = str(m.get("start") or "")
-        return (int(pid) if pid is not None else None), (int(pgid) if pgid is not None else None), start, True
+        return (int(pid) if pid is not None else None), (int(pgid) if pgid is not None else None), start, True, bool(m.get("wrapper"))
     except Exception:
         pass
     try:
         with open(d + "/pid") as fh:
             pid, start = (fh.read().split() + [""])[:2]
         p = int(pid)
-        return p, p, start, False
+        return p, p, start, False, False
     except Exception:
-        return None, None, "", False
-def _cmcp_group_active(pgid, pid=None, start=""):
+        return None, None, "", False, False
+def _cmcp_pid_alive(pid, start=""):
+    if pid is None or pid <= 1:
+        return False
+    f = _cmcp_stat(pid)
+    if f is None or len(f) < 20 or f[0] in ("Z", "X"):
+        return False
+    if start and f[19] != start:
+        return False
+    return True
+def _cmcp_group_active(pgid, pid=None, start="", wrapper=False):
+    if wrapper:
+        return _cmcp_pid_alive(pid, start)
     if pgid is None or pgid <= 1:
         return False
     if pid is not None and start:
@@ -129,16 +140,37 @@ def _cmcp_group_active(pgid, pid=None, start=""):
             return False
     pg = str(pgid)
     start_int = int(start) if start.isdecimal() else None
-    for n in os.listdir("/proc"):
-        if not n.isdecimal():
-            continue
-        f = _cmcp_stat(int(n))
-        if f is None or len(f) < 20 or f[0] in ("Z", "X") or f[2] != pg:
-            continue
-        if start_int is not None and f[19].isdecimal() and int(f[19]) < start_int:
-            continue
-        return True
-    return False
+    prev_zombies = None
+    for _ in range(3):
+        try:
+            os.kill(-pgid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        zombies = set()
+        for n in os.listdir("/proc"):
+            if not n.isdecimal():
+                continue
+            f = _cmcp_stat(int(n))
+            if f is None or len(f) < 20 or f[2] != pg:
+                continue
+            if start_int is not None and f[19].isdecimal() and int(f[19]) < start_int:
+                continue
+            if f[0] in ("Z", "X"):
+                zombies.add(n)
+                continue
+            return True
+        try:
+            os.kill(-pgid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        if prev_zombies is not None and zombies == prev_zombies:
+            return False
+        prev_zombies = zombies
+    return True
 "#;
 
 pub fn validate_exec_id(id: &str) -> Result<()> {
@@ -181,39 +213,106 @@ pub fn code_launch_snippet(language: CodeLanguage, code: &[u8]) -> String {
         CodeLanguage::Bash => ("code.sh", r#"["bash", _path]"#),
     };
     format!(
-        r#"import base64, json, os, shlex, subprocess, sys
+        r#"import base64, json, os, signal, subprocess, sys
 os.umask(0o077)
 _d = "{VM_BASE}/code/" + os.environ.pop("{ENV_CODE_RUN_ID}")
 os.makedirs(_d, mode=0o700, exist_ok=True)
 _path = _d + "/{file}"
 with open(_path, "wb") as _fh:
     _fh.write(base64.b64decode("{b64}"))
-_x = shlex.quote(_d + "/exit")
-_wrap = '"$@"; echo $? > %s.tmp && mv %s.tmp %s' % (_x, _x, _x)
+_wrap = r'''import json, os, signal, subprocess, sys
+d, w, cmd = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+_sig = [False]
+def _on_sig(s, f):
+    _sig[0] = True
+signal.signal(signal.SIGTERM, _on_sig)
+_sub = False
+if sys.platform.startswith("linux"):
+    try:
+        import ctypes
+        _lc = ctypes.CDLL(None)
+        _lc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        _lc.prctl.restype = ctypes.c_int
+        if _lc.prctl(36, 1, 0, 0, 0) == 0:
+            _sub = True
+    except Exception:
+        pass
+pid = os.getpid()
+start = ""
+try:
+    with open("/proc/%d/stat" % pid, "rb") as fh:
+        start = fh.read().rsplit(b")", 1)[1].decode("ascii", "replace").split()[19]
+except Exception:
+    pass
+with open(d + "/meta.json.tmp", "w") as fh:
+    json.dump({{"pid": pid, "pgid": pid, "start": start, "wrapper": True}}, fh)
+os.replace(d + "/meta.json.tmp", d + "/meta.json")
+with open(d + "/pid.tmp", "w") as fh:
+    fh.write("%d %s" % (pid, start))
+os.replace(d + "/pid.tmp", d + "/pid")
+os.write(w, b"OK\n")
+os.close(w)
+if _sig[0]:
+    sys.exit(143)
+p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, close_fds=True)
+rc = None
+if _sub:
+    while True:
+        try:
+            cpid, st = os.waitpid(-1, 0)
+        except ChildProcessError:
+            break
+        if cpid == p.pid:
+            if os.WIFEXITED(st):
+                rc = os.WEXITSTATUS(st)
+            elif os.WIFSIGNALED(st):
+                rc = 128 + os.WTERMSIG(st)
+            p.returncode = rc
+else:
+    r = p.wait()
+    rc = (128 - r) if r < 0 else r
+if not _sig[0] and rc is not None:
+    with open(d + "/exit.tmp", "w") as fh:
+        fh.write(str(rc))
+    os.replace(d + "/exit.tmp", d + "/exit")
+'''
 _env = {{k: v for k, v in os.environ.items() if not k.startswith("CMCP_") and not k.startswith("PLUGIN_")}}
 _env["PYTHONUNBUFFERED"] = "1"
 _cwd = "{CODE_WORKDIR}" if os.path.isdir("{CODE_WORKDIR}") else _d
-with open(_d + "/{CODE_OUTPUT}", "ab") as _log:
-    _p = subprocess.Popen(["/bin/sh", "-c", _wrap, "sh"] + {command}, cwd=_cwd, env=_env,
-                          stdin=subprocess.DEVNULL, stdout=_log, stderr=subprocess.STDOUT,
-                          start_new_session=True, close_fds=True)
-del _env
+_r, _w = os.pipe()
+_p = None
+_ack = b""
 try:
-    _pgid = os.getpgid(_p.pid)
-except Exception:
-    _pgid = _p.pid
-try:
-    with open("/proc/%d/stat" % _p.pid) as _fh:
-        _start = _fh.read().rsplit(")", 1)[1].split()[19]
-except Exception:
-    _start = ""
-with open(_d + "/meta.json.tmp", "w") as _fh:
-    json.dump({{"pid": _p.pid, "pgid": _pgid, "start": _start}}, _fh)
-os.replace(_d + "/meta.json.tmp", _d + "/meta.json")
-with open(_d + "/pid.tmp", "w") as _fh:
-    _fh.write("%d %s" % (_p.pid, _start))
-os.replace(_d + "/pid.tmp", _d + "/pid")
-print("{RESULT_MARKER}" + json.dumps({{"dir": _d, "pid": _p.pid, "pgid": _pgid}}))
+    try:
+        with open(_d + "/{CODE_OUTPUT}", "ab") as _log:
+            _p = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", _wrap, _d, str(_w)] + {command},
+                cwd=_cwd, env=_env,
+                stdin=subprocess.DEVNULL, stdout=_log, stderr=subprocess.STDOUT,
+                start_new_session=True, close_fds=True, pass_fds=(_w,),
+            )
+    finally:
+        os.close(_w)
+        del _env
+    while len(_ack) < 3:
+        _b = os.read(_r, 3 - len(_ack))
+        if not _b:
+            break
+        _ack += _b
+finally:
+    os.close(_r)
+    if _p is not None and _ack != b"OK\n":
+        try:
+            os.killpg(_p.pid, signal.SIGKILL)
+        except Exception:
+            pass
+        try:
+            _p.wait(timeout=5)
+        except Exception:
+            pass
+if _ack != b"OK\n":
+    raise RuntimeError("code wrapper failed to publish metadata")
+print("{RESULT_MARKER}" + json.dumps({{"dir": _d, "pid": _p.pid, "pgid": _p.pid}}))
 "#
     )
 }
@@ -225,9 +324,9 @@ _d = "{VM_BASE}/code/" + os.environ.pop("{ENV_CODE_RUN_ID}")
 _off = int(os.environ.pop("{ENV_CODE_OFFSET}", "0") or 0)
 {PROC_HELPERS}
 _found = os.path.isdir(_d)
-_pid, _pgid, _start, _has_meta = _cmcp_meta(_d)
+_pid, _pgid, _start, _has_meta, _wrapper = _cmcp_meta(_d)
 _missing = (not _found) or (not _has_meta and _pid is None)
-_running = (not _missing) and _cmcp_group_active(_pgid, _pid, _start)
+_running = (not _missing) and _cmcp_group_active(_pgid, _pid, _start, _wrapper)
 _code = None
 if not _running:
     try:
@@ -282,8 +381,8 @@ pub fn code_stop_snippet() -> String {
 _d = "{VM_BASE}/code/" + os.environ.pop("{ENV_CODE_RUN_ID}")
 {PROC_HELPERS}
 _signalled = False
-_pid, _pgid, _start, _has_meta = _cmcp_meta(_d)
-if _pgid is not None and _pgid > 1 and _cmcp_group_active(_pgid, _pid, _start):
+_pid, _pgid, _start, _has_meta, _wrapper = _cmcp_meta(_d)
+if _pgid is not None and _pgid > 1 and _cmcp_group_active(_pgid, _pid, _start, _wrapper):
     try:
         os.killpg(_pgid, signal.SIGTERM)
         _signalled = True
@@ -291,17 +390,17 @@ if _pgid is not None and _pgid > 1 and _cmcp_group_active(_pgid, _pid, _start):
         pass
     if _signalled:
         _deadline = time.monotonic() + {CODE_STOP_GRACE_SECS}
-        while time.monotonic() < _deadline and _cmcp_group_active(_pgid, _pid, _start):
+        while time.monotonic() < _deadline and _cmcp_group_active(_pgid, _pid, _start, _wrapper):
             time.sleep(0.1)
-        if _cmcp_group_active(_pgid, _pid, _start):
+        if _cmcp_group_active(_pgid, _pid, _start, _wrapper):
             try:
                 os.killpg(_pgid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             _kill_deadline = time.monotonic() + 2.0
-            while time.monotonic() < _kill_deadline and _cmcp_group_active(_pgid, _pid, _start):
+            while time.monotonic() < _kill_deadline and _cmcp_group_active(_pgid, _pid, _start, _wrapper):
                 time.sleep(0.1)
-_stopped = not _cmcp_group_active(_pgid, _pid, _start)
+_stopped = not _cmcp_group_active(_pgid, _pid, _start, _wrapper)
 print("{RESULT_MARKER}" + json.dumps({{"signalled": _signalled, "stopped": _stopped}}))
 "#
     )
@@ -423,12 +522,15 @@ pub fn cancel_code_run(
     let val = out
         .result
         .ok_or_else(|| Error::new(ErrorKind::Parse, "code cancel returned no JSON"))?;
-    let stopped = val.get("stopped").and_then(Value::as_bool).unwrap_or(false);
-    let signalled = val
-        .get("signalled")
+    let stopped = val
+        .get("stopped")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
-    Ok(stopped || signalled)
+        .unwrap_or_else(|| {
+            val.get("signalled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
+    Ok(stopped)
 }
 
 /// Append a poll chunk to a bounded `OUTPUT_KEPT` buffer, tracking skipped bytes accurately.
@@ -620,7 +722,12 @@ mod tests {
             ("stop", &stop),
         ] {
             let mut child = std::process::Command::new("python3")
-                .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+                .args([
+                    "-I",
+                    "-S",
+                    "-c",
+                    "import ast, sys\nsrc = sys.stdin.read()\ntree = ast.parse(src)\nfor node in tree.body:\n    if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '_wrap' for t in node.targets):\n        assert isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)\n        ast.parse(node.value.value)\n",
+                ])
                 .stdin(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
@@ -635,18 +742,26 @@ mod tests {
             let output = child.wait_with_output().unwrap();
             assert!(
                 output.status.success(),
-                "{label} snippet failed Python AST parse: {}",
+                "{label} snippet failed python3 -I -S AST parse: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
 
         assert!(launch_sh.contains("start_new_session=True"));
+        assert!(launch_sh.contains("pass_fds=(_w,)"));
+        assert!(launch_sh.contains("\"-I\", \"-S\", \"-c\", _wrap"));
+        assert!(launch_sh.contains("prctl(36, 1, 0, 0, 0)"));
         assert!(launch_sh.contains("meta.json"));
+        assert!(launch_sh.contains("\"wrapper\": True"));
         assert!(launch_sh.contains("\"pgid\""));
         assert!(launch_sh.contains("/pid"));
+        assert!(launch_sh.contains("os.killpg(_p.pid, signal.SIGKILL)"));
 
+        assert!(poll.contains("_cmcp_pid_alive"));
         assert!(poll.contains("_cmcp_group_active"));
+        assert!(poll.contains("os.kill(-pgid, 0)"));
         assert!(poll.contains("(\"Z\", \"X\")"));
+        assert!(poll.contains("\"rb\""));
         assert!(poll.contains("\"missing\""));
 
         assert!(stop.contains("_cmcp_meta"));
@@ -762,6 +877,34 @@ mod tests {
         };
         assert!(!cancel_code_run(
             &still_alive_backend,
+            "adc",
+            AuthMode::Adc,
+            state,
+            "s1",
+            "exec-1"
+        )
+        .unwrap());
+
+        // Explicit stopped: false must NOT be overridden by signalled: true
+        let signalled_not_stopped_backend = StubExecBackend {
+            reply: Some(serde_json::json!({ "signalled": true, "stopped": false })),
+        };
+        assert!(!cancel_code_run(
+            &signalled_not_stopped_backend,
+            "adc",
+            AuthMode::Adc,
+            state,
+            "s1",
+            "exec-1"
+        )
+        .unwrap());
+
+        // Legacy payload omitting `stopped` falls back to `signalled`
+        let legacy_signalled_backend = StubExecBackend {
+            reply: Some(serde_json::json!({ "signalled": true })),
+        };
+        assert!(cancel_code_run(
+            &legacy_signalled_backend,
             "adc",
             AuthMode::Adc,
             state,

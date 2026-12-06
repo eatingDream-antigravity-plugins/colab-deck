@@ -173,7 +173,7 @@ impl ColabCoordinator {
     ) -> Result<()> {
         let key = &context.key;
         let superseded = || Error::new(ErrorKind::Cancelled, "account refresh was superseded");
-        let (need_env, known, cached_generation) = {
+        let (need_env, known, cached_generation, eligible_code_runs) = {
             let state = self.state.lock().unwrap();
             if state.epoch != epoch || self.shutdown.is_cancelled() {
                 return Err(superseded());
@@ -185,7 +185,23 @@ impl ColabCoordinator {
                 .iter()
                 .filter_map(|s| s.endpoint.clone())
                 .collect::<BTreeSet<_>>();
-            (need_env, known, state.ledger(key.mode).generation)
+            let eligible_code_runs = state
+                .code_runs
+                .iter()
+                .filter(|run| {
+                    run.context.key == *key
+                        && run.needs_recovery_check
+                        && !run.worker_active
+                        && run.info.state == "running"
+                })
+                .map(|run| run.info.exec_id.clone())
+                .collect::<BTreeSet<_>>();
+            (
+                need_env,
+                known,
+                state.ledger(key.mode).generation,
+                eligible_code_runs,
+            )
         };
         // Capture the committed generation before sampling, including writes by
         // another coordinator. If the ledger is unreadable, skip reconciliation.
@@ -444,7 +460,7 @@ impl ColabCoordinator {
         }
         if sessions_ok && key.mode == BackendMode::Real {
             self.check_recovered_deploys(context, now);
-            self.check_recovered_code_runs(context);
+            self.check_recovered_code_runs(context, &eligible_code_runs);
         }
         refresh_error.map_or(Ok(()), Err)
     }

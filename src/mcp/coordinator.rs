@@ -223,6 +223,7 @@ impl ColabCoordinator {
                 flights: BTreeMap::new(),
                 mock_endpoint_gates: BTreeMap::new(),
                 reservations: BTreeMap::new(),
+                code_run_reservations: BTreeMap::new(),
                 jobs: Versioned::default(),
                 runs: Versioned::default(),
                 code_runs: Versioned::default(),

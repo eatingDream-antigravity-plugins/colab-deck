@@ -12,7 +12,7 @@ use crate::util::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -557,6 +557,24 @@ pub(crate) struct SessionLease {
     _lock: File,
 }
 
+/// Cross-process per-run advisory lease (`<data_dir>/code_exec_claims/<exec_id>.lock`).
+/// Released automatically on drop or process crash.
+pub(crate) struct CodeRunLease {
+    _lock: File,
+}
+
+fn valid_code_claim_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
 impl SessionLedger {
     pub fn new(data_dir: &Path) -> Self {
         Self {
@@ -766,6 +784,112 @@ impl SessionLedger {
             _directory: directory,
             _lock: lock,
         })
+    }
+
+    fn code_exec_claims_dir(&self) -> PathBuf {
+        self.path.with_file_name("code_exec_claims")
+    }
+
+    /// Try to acquire an exclusive cross-process lease for `exec_id`.
+    /// Returns `Ok(None)` when another active worker/process already holds the lease.
+    pub(crate) fn try_claim_code_run(&self, exec_id: &str) -> Result<Option<CodeRunLease>> {
+        if !valid_code_claim_id(exec_id) {
+            return Err(Error::invalid("exec_id", "invalid code execution id"));
+        }
+        if let Some(parent) = self.path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        let claims_dir = self.code_exec_claims_dir();
+        ensure_private_dir(&claims_dir)?;
+        let path = claims_dir.join(format!("{exec_id}.lock"));
+        for _ in 0..3 {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+                #[cfg(target_os = "linux")]
+                options.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+                #[cfg(target_os = "macos")]
+                options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+            }
+            let file = options.open(&path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(Error::invalid("lock", "lock target must be a regular file"));
+            }
+            match file.try_lock() {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let same_inode = fs::symlink_metadata(&path).is_ok_and(|cur| {
+                            cur.is_file() && cur.dev() == meta.dev() && cur.ino() == meta.ino()
+                        });
+                        if !same_inode {
+                            continue;
+                        }
+                    }
+                    return Ok(Some(CodeRunLease { _lock: file }));
+                }
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Prune unlocked claim files for runs that are no longer present in the ledger.
+    pub(crate) fn prune_code_run_claims(&self) -> Result<()> {
+        let claims_dir = self.code_exec_claims_dir();
+        let entries = match fs::read_dir(&claims_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let active: BTreeSet<String> = self
+            .load()?
+            .code_runs
+            .into_iter()
+            .map(|r| r.exec_id)
+            .collect();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(exec_id) = name_str.strip_suffix(".lock") else {
+                continue;
+            };
+            if active.contains(exec_id) {
+                continue;
+            }
+            let path = entry.path();
+            let mut options = OpenOptions::new();
+            options.read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                #[cfg(target_os = "linux")]
+                options.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+                #[cfg(target_os = "macos")]
+                options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+            }
+            let file = match options.open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => continue,
+            };
+            if !file.metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            if file.try_lock().is_ok() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1009,5 +1133,36 @@ mod tests {
 
         let reloaded = store.load().unwrap();
         assert_eq!(reloaded.code_runs, vec![minimal, full]);
+    }
+
+    #[test]
+    fn code_run_lease_blocks_competing_claims_and_prunes_unlocked_terminal_files() {
+        let root = PrivateDir::new(&std::env::temp_dir(), "code-run-lease").unwrap();
+        let store = SessionLedger::new(root.path());
+
+        let lease_a = store
+            .try_claim_code_run("exec-a")
+            .unwrap()
+            .expect("first claim must succeed");
+        assert!(
+            store.try_claim_code_run("exec-a").unwrap().is_none(),
+            "competing claim must return None while lease is held"
+        );
+
+        let lease_b = store
+            .try_claim_code_run("exec-b")
+            .unwrap()
+            .expect("independent run claim must succeed");
+        drop(lease_b);
+
+        // Neither exec-a nor exec-b is in ledger: prune must keep locked exec-a and delete unlocked exec-b.
+        store.prune_code_run_claims().unwrap();
+        let claims_dir = root.path().join("code_exec_claims");
+        assert!(claims_dir.join("exec-a.lock").exists());
+        assert!(!claims_dir.join("exec-b.lock").exists());
+
+        drop(lease_a);
+        store.prune_code_run_claims().unwrap();
+        assert!(!claims_dir.join("exec-a.lock").exists());
     }
 }

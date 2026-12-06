@@ -265,6 +265,7 @@ pub(super) struct CoordinatorState {
     // Mock endpoints exist only inside this process.
     pub(super) mock_endpoint_gates: BTreeMap<String, Arc<Mutex<()>>>,
     pub(super) reservations: BTreeMap<AccountKey, BTreeSet<String>>,
+    pub(super) code_run_reservations: BTreeMap<AccountKey, usize>,
     pub(super) jobs: Versioned<Vec<ManagedJob>>,
     pub(super) runs: Versioned<Vec<ManagedRun>>,
     pub(super) code_runs: Versioned<Vec<ManagedCodeRun>>,
