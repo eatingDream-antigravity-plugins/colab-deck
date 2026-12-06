@@ -197,12 +197,64 @@ pub fn build_argv(
     Ok(argv)
 }
 
+fn is_upgrade_header(diagnostic: &str) -> bool {
+    diagnostic
+        .strip_prefix("A new version of Colab CLI is available: ")
+        .and_then(|text| text.strip_suffix(')'))
+        .and_then(|text| text.split_once(" (current: "))
+        .is_some_and(|(latest, current)| {
+            [latest, current].into_iter().all(|v| {
+                !v.is_empty()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".+-_".contains(&b))
+            })
+        })
+}
+
+fn is_sessions_preamble(line: &str, diagnostic: &str, saw_update_header: bool) -> bool {
+    if matches!(
+        diagnostic,
+        "You can run 'colab update --install' to upgrade in place."
+            | "Run 'colab update' to update."
+            | "Run 'uv tool install -U google-colab-cli' to update."
+            | "Run 'pip install --upgrade google-colab-cli' to update."
+            | "To silence this check, set \"enable_update_check\": false in ~/.config/colab-cli/settings.json"
+    ) {
+        return true;
+    }
+    if saw_update_header
+        && line.starts_with("[colab] ")
+        && diagnostic
+            .strip_prefix("Run '")
+            .and_then(|text| text.strip_suffix("' to update."))
+            .is_some_and(|cmd| {
+                !cmd.trim().is_empty()
+                    && !cmd.contains('\'')
+                    && !cmd.contains('|')
+                    && cmd.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+            })
+    {
+        return true;
+    }
+    if line
+        .strip_prefix("[colab] Notice: ")
+        .is_some_and(|msg| !msg.trim().is_empty())
+    {
+        return true;
+    }
+    diagnostic
+        .strip_prefix("Pruned ")
+        .and_then(|text| text.strip_suffix(" stale local session(s)."))
+        .is_some_and(|count| count.parse::<usize>().is_ok())
+}
+
 /// Parse `colab sessions` output lines.
 pub fn parse_sessions(stdout: &str) -> Result<Vec<ServerSession>> {
     let mut list = Vec::new();
     let mut endpoints = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut empty = false;
+    let mut saw_update_header = false;
     let unexpected = || {
         Error::new(
             ErrorKind::Parse,
@@ -215,30 +267,18 @@ pub fn parse_sessions(stdout: &str) -> Result<Vec<ServerSession>> {
         .filter(|line| !line.is_empty())
     {
         let diagnostic = line.strip_prefix("[colab] ").unwrap_or(line);
-        if matches!(
-            diagnostic,
-            "You can run 'colab update --install' to upgrade in place."
-                | "Run 'uv tool install -U google-colab-cli' to update."
-                | "Run 'pip install --upgrade google-colab-cli' to update."
-                | "To silence this check, set \"enable_update_check\": false in ~/.config/colab-cli/settings.json"
-        ) || diagnostic.strip_prefix("A new version of Colab CLI is available: ")
-            .and_then(|text| text.strip_suffix(')'))
-            .and_then(|text| text.split_once(" (current: "))
-            .is_some_and(|(latest, current)| [latest, current].into_iter().all(|v|
-                !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))))
-        {
-            continue;
-        }
-        if diagnostic
-            .strip_prefix("Pruned ")
-            .and_then(|text| text.strip_suffix(" stale local session(s)."))
-            .is_some_and(|count| count.parse::<usize>().is_ok())
-        {
-            continue;
-        }
-        if diagnostic == "No active sessions found on server." && !empty && list.is_empty() {
-            empty = true;
-            continue;
+        if !empty && list.is_empty() {
+            if is_upgrade_header(diagnostic) {
+                saw_update_header = true;
+                continue;
+            }
+            if is_sessions_preamble(line, diagnostic, saw_update_header) {
+                continue;
+            }
+            if diagnostic == "No active sessions found on server." {
+                empty = true;
+                continue;
+            }
         }
         let entry = parse_session_line(line).ok_or_else(unexpected)?;
         if empty
@@ -368,9 +408,11 @@ pub fn classify_failure(out: &ExecResult) -> Error {
     } else if has("Allocation refused") || has("HTTP 412") || has("HTTP 503") {
         ErrorKind::CapacityRefused
     } else if all.lines().any(|l| {
-        l.trim_start().starts_with("ReadTimeout:")
-            || l.trim_start()
-                .starts_with("requests.exceptions.ReadTimeout:")
+        let l = l.trim_start();
+        l.starts_with("ReadTimeout:")
+            || l.starts_with("requests.exceptions.ReadTimeout:")
+            || l.strip_prefix("[colab] Allocation request for ")
+                .is_some_and(|rest| rest.contains(" timed out."))
     }) {
         ErrorKind::AllocationTimeout
     } else if has("(HTTP 429)") {
@@ -776,16 +818,55 @@ diagnostic remains visible"#
     fn parser_requires_complete_recognized_session_output() {
         let empty = "[colab] A new version of Colab CLI is available: 1.2.3 (current: 1.2.2)\n[colab] Run 'uv tool install -U google-colab-cli' to update.\n[colab] Pruned 1 stale local session(s).\n[colab] No active sessions found on server.\n";
         assert!(parse_sessions(empty).unwrap().is_empty());
+
+        // Cached upgrade banner emitted by google-colab-cli (`maybe_show_cached_banner`).
+        let cached_banner_empty = "\n[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n[colab] Run 'colab update' to update.\n[colab] To silence this check, set \"enable_update_check\": false in ~/.config/colab-cli/settings.json\n\n[colab] No active sessions found on server.\n";
+        assert!(parse_sessions(cached_banner_empty).unwrap().is_empty());
+
+        // Standalone notices + upgrade banner introduced in google-colab-cli 0.8.1.
+        let notice_and_upgrade = "\n[colab] A new version of Colab CLI is available: 0.8.2 (current: 0.8.1)\n[colab] Run 'colab update' to update.\n\n[colab] Notice: Legacy tunnel API deprecation notice.\n[colab] Notice: Upgrade soon for public API support.\n[colab] To silence this check, set \"enable_update_check\": false in ~/.config/colab-cli/settings.json\n\n[test] endpoint-1 | Hardware: L4 | Shape: STANDARD | Variant: GPU\n";
+        assert_eq!(parse_sessions(notice_and_upgrade).unwrap().len(), 1);
+
+        // Standalone notice alone when CLI is already up to date.
+        let notice_only_empty = "\n[colab] Notice: Temporary backend maintenance.\n[colab] To silence this check, set \"enable_update_check\": false in ~/.config/colab-cli/settings.json\n\n[colab] No active sessions found on server.\n";
+        assert!(parse_sessions(notice_only_empty).unwrap().is_empty());
+
+        // Future install command hint after recognized upgrade header.
+        let future_hint = "[colab] A new version of Colab CLI is available: 0.9.0 (current: 0.8.1)\n[colab] Run 'pip install -U google-colab-cli' to update.\n[colab] No active sessions found on server.\n";
+        assert!(parse_sessions(future_hint).unwrap().is_empty());
+
         let complete = "[test] endpoint-1 | Hardware: L4 | Shape: STANDARD | Variant: GPU";
         for bad in [
             "".into(),
             "No sessions".into(),
+            "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n[colab] Run 'colab update' to update.\n".into(),
+            "[colab] Notice: Standalone notice without session result.\n".into(),
+            "Notice: Unprefixed notice.\n[colab] No active sessions found on server.\n".into(),
+            "[colab] Notice:   \n[colab] No active sessions found on server.\n".into(),
+            "[colab] Run 'unknown-cmd' to update.\n[colab] No active sessions found on server.\n".into(),
+            "[colab] A new version of Colab CLI is available: 0.9.0 (current: 0.8.1)\n[colab] Run '   ' to update.\n[colab] No active sessions found on server.\n".into(),
             format!("{complete}\nunrecognized session output"),
             format!("{complete}\n{complete}"),
             format!("{complete}\n{empty}"),
+            format!("{complete}\n[colab] Notice: Trailing notice after session."),
+            "[colab] No active sessions found on server.\n[colab] Notice: Trailing notice.".into(),
         ] {
-            assert_eq!(parse_sessions(&bad).unwrap_err().kind, ErrorKind::Parse);
+            assert_eq!(
+                parse_sessions(&bad).unwrap_err().kind,
+                ErrorKind::Parse,
+                "expected Parse error for: {bad:?}"
+            );
         }
+    }
+
+    #[test]
+    fn classify_failure_recognizes_cli_081_allocation_timeout() {
+        let err = classify_failure(&ExecResult {
+            code: Some(1),
+            stderr: "[colab] Allocation request for G4 timed out. Run `colab sessions` to check if an assignment succeeded on the server.\n".into(),
+            ..Default::default()
+        });
+        assert_eq!(err.kind, ErrorKind::AllocationTimeout);
     }
 
     #[test]
