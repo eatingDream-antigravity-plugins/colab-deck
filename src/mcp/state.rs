@@ -270,7 +270,7 @@ pub(super) struct CoordinatorState {
     pub(super) hf_token_ver: u64,
     pub(super) plugins: Versioned<Vec<InstalledPlugin>>,
     pub(super) plugin_errors: Versioned<Vec<PluginLoadError>>,
-    pub(super) plugins_fingerprint: Vec<(String, i128, u64)>,
+    pub(super) plugins_fingerprint: Option<Vec<(String, i128, u64)>>,
 }
 
 impl CoordinatorState {

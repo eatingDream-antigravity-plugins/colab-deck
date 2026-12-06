@@ -23,7 +23,7 @@ description: >-
 
 `colab_session_action` requires `action`. Pass `expected_backend_mode` and `account_id` from the latest snapshot for session, deployment and watchdog actions. For an existing runtime, also pass its `endpoint` when supported.
 
-- `provision` accepts `name?`, `accelerator?`, `high_mem?` (`NONE`/`T4`/`A100`), `min_vram_mib?`, `max_attempts?`, `wait_for_capacity_secs?` (0–14400), `max_runtime_secs?`, `idle_timeout_secs?`, `max_spend_cu?`, `min_balance_cu?`, and `preview?`. Omit a guard field to inherit its default. Use `null` or `0` to clear the runtime, idle or spend limit. Use `null` to clear the balance floor.
+- `provision` accepts `name?`, `accelerator?`, `high_mem?` (boolean; valid only on `NONE`, `T4`, `A100`), `min_vram_mib?`, `max_attempts?`, `wait_for_capacity_secs?` (0–14400), `max_runtime_secs?`, `idle_timeout_secs?`, `max_spend_cu?`, `min_balance_cu?`, and `preview?`. Omit a guard field to inherit its default. Use `null` or `0` to clear the runtime, idle or spend limit. Use `null` to clear the balance floor.
 - `cancel_provision` takes `job_id`.
 - `stop`, `restart_kernel` and `url` take `session` or `name`. `stop` and `reap_orphan` also accept `cross_account: true` to stop a runtime on a non-active saved `account_id` without switching, plus `preview: true`.
 - `reap_orphan` takes the `endpoint` of a `[?]` runtime.

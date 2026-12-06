@@ -248,6 +248,10 @@ pub(crate) struct PersistedRunEndpoint {
     pub(crate) health: Option<String>,
 }
 
+fn default_had_secrets() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DeployRunMetadata {
     pub(crate) session: String,
@@ -256,7 +260,7 @@ pub(crate) struct DeployRunMetadata {
     pub(crate) started_at_secs: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) endpoints: Vec<PersistedRunEndpoint>,
-    #[serde(default)]
+    #[serde(default = "default_had_secrets")]
     pub(crate) had_secrets: bool,
 }
 
@@ -919,6 +923,22 @@ mod tests {
         assert_eq!(
             recovered["tail-endpoint"].external_name.as_deref(),
             Some(&name[..32])
+        );
+    }
+
+    #[test]
+    fn legacy_deploy_metadata_without_had_secrets_defaults_fail_closed() {
+        let legacy = serde_json::json!({
+            "plugin_id": "llama-cpp",
+            "session": "c-g4-test",
+            "created": false,
+            "started_at_secs": 1700000000_u64,
+            "endpoints": []
+        });
+        let meta: DeployRunMetadata = serde_json::from_value(legacy).unwrap();
+        assert!(
+            meta.had_secrets,
+            "legacy persisted deploy metadata without had_secrets must default to true (CWE-532)"
         );
     }
 }

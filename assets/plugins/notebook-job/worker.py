@@ -16,6 +16,7 @@ finished job is left idle.
 import ast
 import functools
 import http.server
+import io
 import json
 import keyword
 import math
@@ -25,6 +26,7 @@ import signal
 import sys
 import threading
 import time
+import tokenize
 import urllib.parse
 import urllib.request
 
@@ -227,10 +229,32 @@ def notebook_name(url, metadata):
 
 # ------------------------------------------------------------- parameters
 
-FORM_FIELD = re.compile(
-    r"^(?P<indent>[ \t]*)(?P<name>[^\W\d]\w*)[ \t]*=[ \t]*(?P<value>.*?)[ \t]*"
-    r"(?P<comment>#[ \t]*@param\b.*)$"
+FORM_ASSIGN = re.compile(
+    r"^(?P<indent>[ \t]*)(?P<name>[^\W\d]\w*)[ \t]*=[ \t]*(?P<value>.+)$"
 )
+PARAM_COMMENT = re.compile(r"^#[ \t]*@param\b")
+
+
+def _param_comment_columns(src, lines):
+    cols = {}
+    last_line = 0
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            last_line = max(last_line, tok.start[0])
+            if tok.type == tokenize.COMMENT and PARAM_COMMENT.match(tok.string):
+                cols.setdefault(tok.start[0], tok.start[1])
+    except (tokenize.TokenError, IndentationError):
+        for lineno in range(max(1, last_line), len(lines) + 1):
+            if lineno in cols:
+                continue
+            try:
+                for tok in tokenize.generate_tokens(io.StringIO(lines[lineno - 1]).readline):
+                    if tok.type == tokenize.COMMENT and PARAM_COMMENT.match(tok.string):
+                        cols.setdefault(lineno, tok.start[1])
+                        break
+            except (tokenize.TokenError, IndentationError):
+                pass
+    return cols
 
 
 def parse_parameters(text):
@@ -278,10 +302,19 @@ def set_parameters(cells, params, new_cell):
     for cell in cells:
         if cell.get("cell_type") != "code":
             continue
-        lines = cell_source(cell).split("\n")
+        src = cell_source(cell)
+        lines = src.split("\n")
+        param_cols = _param_comment_columns(src, lines)
+        if not param_cols:
+            continue
         changed = False
         for i, line in enumerate(lines):
-            m = FORM_FIELD.match(line)
+            col = param_cols.get(i + 1)
+            if col is None:
+                continue
+            lhs_rhs = line[:col].rstrip(" \t")
+            comment = line[col:]
+            m = FORM_ASSIGN.match(lhs_rhs)
             if m and m.group("name") in params:
                 name = m.group("name")
                 try:
@@ -294,7 +327,7 @@ def set_parameters(cells, params, new_cell):
                     m.group("indent"),
                     name,
                     params[name],
-                    m.group("comment"),
+                    comment,
                 )
                 in_form.add(name)
                 changed = True
@@ -303,7 +336,12 @@ def set_parameters(cells, params, new_cell):
     rest = [k for k in params if k not in in_form]
     cells[:] = [c for c in cells if "injected-parameters" not in cell_tags(c)]
     if rest:
-        at = next((i + 1 for i, c in enumerate(cells) if "parameters" in cell_tags(c)), 0)
+        param_cells = [i for i, c in enumerate(cells) if "parameters" in cell_tags(c)]
+        if len(param_cells) > 1:
+            raise ValueError(
+                "notebook has multiple cells tagged 'parameters'; keep at most one parameters cell"
+            )
+        at = param_cells[0] + 1 if param_cells else 0
         cells.insert(
             at,
             new_cell("# Parameters\n" + "\n".join("%s = %r" % (k, params[k]) for k in rest)),
@@ -435,11 +473,16 @@ def save_html(nb, path):
         from nbconvert import HTMLExporter
 
         body, _ = HTMLExporter().from_notebook_node(nb)
+        write_atomic(path, redact(body).encode("utf-8"))
+        return True
     except Exception as exc:
         print("HTML export skipped: %s: %s" % (type(exc).__name__, exc), flush=True)
+        for stale in (path, path + ".tmp"):
+            try:
+                os.unlink(stale)
+            except OSError:
+                pass
         return False
-    write_atomic(path, redact(body).encode("utf-8"))
-    return True
 
 
 def run_cells(nb, ipynb_path):
@@ -499,8 +542,55 @@ def run_cells(nb, ipynb_path):
 # ------------------------------------------------------------- results server
 
 
+def _confined_open(root_dir, target_path):
+    """Open a regular file or verify a directory strictly within root_dir without following symlinks."""
+    root_real = os.path.realpath(root_dir)
+    rel = os.path.relpath(os.path.abspath(target_path), os.path.abspath(root_dir))
+    if rel == ".." or rel.startswith(".." + os.sep):
+        raise PermissionError("path escapes outputs root")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(root_real, dir_flags)
+    try:
+        if rel == ".":
+            return ("dir", root_real, None)
+        parts = [p for p in rel.split(os.sep) if p and p != "."]
+        cur_real = root_real
+        for part in parts[:-1]:
+            if part == "..":
+                raise PermissionError("path traversal rejected")
+            next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+            cur_real = os.path.join(cur_real, part)
+        leaf = parts[-1]
+        if leaf == "..":
+            raise PermissionError("path traversal rejected")
+        leaf_path = os.path.join(cur_real, leaf)
+        st = os.lstat(leaf_path)
+        import stat as _stat
+
+        if _stat.S_ISLNK(st.st_mode):
+            raise PermissionError("symlinks are not served")
+        if _stat.S_ISDIR(st.st_mode):
+            # Confirm via O_NOFOLLOW + O_DIRECTORY open
+            sub_fd = os.open(leaf, dir_flags, dir_fd=dir_fd)
+            os.close(sub_fd)
+            return ("dir", leaf_path, None)
+        if not _stat.S_ISREG(st.st_mode):
+            raise PermissionError("only regular files are served")
+        fd = os.open(leaf, file_flags, dir_fd=dir_fd)
+        fst = os.fstat(fd)
+        if not _stat.S_ISREG(fst.st_mode):
+            os.close(fd)
+            raise PermissionError("not a regular file")
+        return ("file", leaf_path, os.fdopen(fd, "rb"))
+    finally:
+        os.close(dir_fd)
+
+
 class ResultsHandler(http.server.SimpleHTTPRequestHandler):
-    """Serves /content/outputs on 127.0.0.1 with strict sandbox CSP headers."""
+    """Serves /content/outputs on 127.0.0.1 with strict sandbox CSP and symlink confinement."""
 
     def end_headers(self):
         self.send_header(
@@ -510,11 +600,72 @@ class ResultsHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         super().end_headers()
 
+    def list_directory(self, path):
+        import html as _html
+        import io as _io
+
+        try:
+            root_real = os.path.realpath(self.directory)
+            dir_real = os.path.realpath(path)
+            if dir_real != root_real and not dir_real.startswith(root_real + os.sep):
+                self.send_error(403, "Forbidden")
+                return None
+            entries = sorted(os.listdir(dir_real), key=lambda a: a.lower())
+        except OSError:
+            self.send_error(404, "Not found")
+            return None
+        display = _html.escape(urllib.parse.unquote(self.path), quote=False)
+        rows = []
+        for name in entries:
+            full = os.path.join(dir_real, name)
+            if os.path.islink(full):
+                continue
+            disp = name + ("/" if os.path.isdir(full) else "")
+            href = urllib.parse.quote(name, errors="surrogatepass") + ("/" if os.path.isdir(full) else "")
+            rows.append(f'<li><a href="{href}">{_html.escape(disp, quote=False)}</a></li>')
+        body = (
+            f"<!doctype html><html><head><meta charset='utf-8'><title>Outputs {display}</title></head>"
+            f"<body><h2>Outputs {display}</h2><ul>{''.join(rows)}</ul></body></html>"
+        ).encode("utf-8", errors="replace")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        return _io.BytesIO(body)
+
     def send_head(self):
-        path = self.translate_path(self.path)
-        if os.path.isdir(path) and urllib.parse.urlsplit(self.path).path.endswith("/"):
-            return self.list_directory(path)
-        return super().send_head()
+        raw_path = self.translate_path(self.path)
+        try:
+            kind, resolved, fh = _confined_open(self.directory, raw_path)
+        except PermissionError:
+            self.send_error(403, "Forbidden")
+            return None
+        except FileNotFoundError:
+            self.send_error(404, "File not found")
+            return None
+        except OSError:
+            self.send_error(404, "Not found")
+            return None
+        if kind == "dir":
+            parts = urllib.parse.urlsplit(self.path)
+            if not parts.path.endswith("/"):
+                self.send_response(301)
+                self.send_header("Location", parts.path + "/" + (("?" + parts.query) if parts.query else ""))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
+            return self.list_directory(resolved)
+        try:
+            fs = os.fstat(fh.fileno())
+            self.send_response(200)
+            self.send_header("Content-Type", self.guess_type(resolved))
+            self.send_header("Content-Length", str(fs.st_size))
+            self.send_header("Last-Modified", self.date_time_string(fs.st_mtime))
+            self.end_headers()
+            return fh
+        except Exception:
+            fh.close()
+            raise
 
     def copyfile(self, source, outputfile):
         last = time.monotonic()

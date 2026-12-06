@@ -786,7 +786,7 @@ fn project_multi_account_totals(
         "accounts_with_balance": accounts_with_balance,
         "total_balance_cu": (accounts_with_balance > 0).then_some(total_balance),
         "total_projected_balance_cu": (accounts_with_balance > 0).then_some(total_projected),
-        "total_rate_cu_per_hour": total_rate,
+        "total_rate_cu_per_hour": (accounts_with_balance > 0).then_some(total_rate),
         "total_sessions": total_sessions,
     })
 }

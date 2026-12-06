@@ -2522,3 +2522,122 @@ fn multi_account_overview_and_cross_account_stop_preserve_stale_guard() {
     );
     coord.shutdown();
 }
+
+#[test]
+fn preview_guard_orphan_stop_preview_and_plugin_script_fingerprint() {
+    let dir = PrivateDir::new(&std::env::temp_dir(), "mcp-preview-guard").unwrap();
+    let coord = ColabCoordinator::with_host(dir.path().to_path_buf(), Some(true), Host::denied());
+    let html = HtmlLoader::new(None);
+    let mut conn = Connection::default();
+    coord.refresh(true).unwrap();
+
+    let _ = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        0,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "clientInfo": {"name": "fixture", "version": "0"},
+            "capabilities": {}
+        }),
+    );
+    let _ = handle_rpc(
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        &mut conn,
+        &coord,
+        &html,
+    );
+
+    // 1. preview: true on unsupported actions MUST fail cleanly without mutating state
+    let bad_restart = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        1,
+        "tools/call",
+        json!({
+            "name": "colab_session_action",
+            "arguments": { "action": "restart_kernel", "session": "c-g4-train", "preview": true }
+        }),
+    );
+    assert_eq!(bad_restart["result"]["isError"], true);
+    assert!(bad_restart["result"]["structuredContent"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("preview is not supported"));
+
+    let bad_cancel = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        2,
+        "tools/call",
+        json!({
+            "name": "colab_deploy_action",
+            "arguments": { "action": "cancel", "run_id": "run-none", "preview": true }
+        }),
+    );
+    assert_eq!(bad_cancel["result"]["isError"], true);
+
+    // 2. action: "stop" preview with orphan "[?]" + explicit endpoint succeeds
+    let orphan_preview = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        3,
+        "tools/call",
+        json!({
+            "name": "colab_session_action",
+            "arguments": {
+                "action": "stop",
+                "session": "[?]",
+                "endpoint": "m-s-demo-web9",
+                "preview": true
+            }
+        }),
+    );
+    assert_eq!(orphan_preview["result"]["isError"], false);
+    assert_eq!(
+        orphan_preview["result"]["structuredContent"]["preview"],
+        true
+    );
+    assert_eq!(
+        orphan_preview["result"]["structuredContent"]["endpoint"],
+        "m-s-demo-web9"
+    );
+    assert_eq!(
+        orphan_preview["result"]["structuredContent"]["orphan"],
+        true
+    );
+
+    // 3. PluginStore::fingerprint detects creation and edits of custom run.script filenames
+    let plugin_dir = dir.path().join("plugins").join("custom-serve");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("plugin.toml"),
+        "id = \"custom-serve\"\nversion = \"0.1.0\"\n[name]\nen = \"Custom\"\n[description]\nen = \"Custom\"\n[run]\nruntime = \"python3\"\nscript = \"serve.py\"\n",
+    )
+    .unwrap();
+    let store = colab_mcp::plugins::PluginStore::new(dir.path());
+    let fp_missing = store.fingerprint();
+    fs::write(plugin_dir.join("serve.py"), "print('v1')\n").unwrap();
+    let fp_created = store.fingerprint();
+    assert_ne!(
+        fp_missing, fp_created,
+        "creating custom run.script must change plugin fingerprint"
+    );
+    fs::write(
+        plugin_dir.join("serve.py"),
+        "print('v2 with extra bytes')\n",
+    )
+    .unwrap();
+    let fp_edited = store.fingerprint();
+    assert_ne!(
+        fp_created, fp_edited,
+        "editing custom run.script must change plugin fingerprint"
+    );
+
+    coord.shutdown();
+}

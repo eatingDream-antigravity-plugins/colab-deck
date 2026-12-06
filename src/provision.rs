@@ -290,6 +290,9 @@ pub(crate) fn provision_with_tracking(
 
     let max_attempts = spec.attempts();
     let mut last_err: Option<Error> = None;
+    let mut capacity_wait_started: Option<Instant> = None;
+    let mut capacity_refused: u32 = 0;
+    let mut first_request = true;
 
     for attempt in 1..=max_attempts {
         if cancel.is_cancelled() {
@@ -300,8 +303,6 @@ pub(crate) fn provision_with_tracking(
             return Err(err);
         }
 
-        let mut capacity_wait_started: Option<Instant> = None;
-        let mut capacity_refused: u32 = 0;
         let mut attempt_started_at_secs;
 
         let endpoint = loop {
@@ -320,11 +321,28 @@ pub(crate) fn provision_with_tracking(
 
             // Re-list sessions before every allocation request (except the very first request
             // of attempt 1) so externally opened runtimes are never mistaken for leftovers.
-            let prior = if attempt == 1 && capacity_refused == 0 {
+            let prior = if first_request {
+                first_request = false;
                 existing.clone()
             } else {
                 backend.sessions(account_id, auth_mode, state_file, cancel)?
             };
+            if let Some(since) = capacity_wait_started {
+                if spec.wait_for_capacity_secs > 0
+                    && since.elapsed() >= Duration::from_secs(spec.wait_for_capacity_secs)
+                {
+                    let err = last_err.take().unwrap_or_else(|| {
+                        Error::new(
+                            ErrorKind::CapacityRefused,
+                            "capacity wait budget exhausted before next allocation attempt",
+                        )
+                    });
+                    on_event(ProvisionEvent::Failed {
+                        message: err.message.clone(),
+                    });
+                    return Err(err);
+                }
+            }
             if prior.len() as u32 + limit.reserved >= limit.max_concurrent
                 || prior
                     .iter()
@@ -466,13 +484,16 @@ pub(crate) fn provision_with_tracking(
                     {
                         let since = *capacity_wait_started.get_or_insert_with(Instant::now);
                         capacity_refused = capacity_refused.saturating_add(1);
-                        let waited_secs = since.elapsed().as_secs();
+                        let elapsed = since.elapsed();
+                        let waited_secs = elapsed.as_secs();
                         let delay = if backend.is_mock() {
                             0
                         } else {
                             spec.retry_delay_secs.max(1)
                         };
-                        if waited_secs.saturating_add(delay) <= spec.wait_for_capacity_secs {
+                        let budget = Duration::from_secs(spec.wait_for_capacity_secs);
+                        if elapsed.saturating_add(Duration::from_secs(delay)) < budget {
+                            last_err = Some(err);
                             on_event(ProvisionEvent::WaitingForCapacity {
                                 attempt,
                                 accelerator: spec.accelerator,

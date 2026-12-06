@@ -17,6 +17,7 @@ use crate::sessions::{
 use crate::settings::{Accelerator, BackendMode, Defaults, GuardPolicy};
 use crate::util::{now_secs, redact_secrets, CancelToken, PrivateDir};
 use crate::watchdog::{cancel_watchdog, extend_watchdog, start_watchdog, watchdog_status};
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 impl ColabCoordinator {
@@ -281,6 +282,115 @@ impl ColabCoordinator {
         find_pending_stop(state.ledger(ctx.key.mode), &ctx.key.id, session, endpoint)
     }
 
+    pub(crate) fn preview_stop_in(&self, context: &AccountContext, name: &str) -> Result<Value> {
+        let hinted = context.hinted_endpoint(name);
+        let explicit = hinted.filter(|_| context.explicit_endpoint);
+        if let Some(target) = self.pending_target(context, Some(name), explicit)? {
+            return Ok(json!({
+                "preview": true,
+                "action": "stop",
+                "account_id": context.key.id,
+                "session": target.name,
+                "endpoint": target.endpoint,
+                "pending_stop": true,
+            }));
+        }
+        if name == "[?]" {
+            let endpoint = explicit.ok_or_else(|| {
+                Error::invalid("endpoint", "an orphan stop requires a verified endpoint")
+            })?;
+            let mut val = self.preview_reap_orphan_in(context, Some(name), endpoint)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("action".into(), Value::String("stop".into()));
+                obj.insert("orphan".into(), Value::Bool(true));
+            }
+            return Ok(val);
+        }
+        validate_session_name(name)?;
+        let live = self.live_named_session(context, name, &self.shutdown)?;
+        Ok(json!({
+            "preview": true,
+            "action": "stop",
+            "account_id": context.key.id,
+            "session": name,
+            "endpoint": live.endpoint,
+            "hardware": live.hardware,
+            "region": live.region,
+        }))
+    }
+
+    pub(crate) fn preview_reap_orphan_in(
+        &self,
+        context: &AccountContext,
+        name: Option<&str>,
+        endpoint: &str,
+    ) -> Result<Value> {
+        if !valid_endpoint(endpoint) {
+            return Err(Error::invalid("endpoint", "invalid endpoint"));
+        }
+        if let Some(target) = self.pending_target(context, name, Some(endpoint))? {
+            return Ok(json!({
+                "preview": true,
+                "action": "reap_orphan",
+                "account_id": context.key.id,
+                "session": target.name,
+                "endpoint": endpoint,
+                "pending_stop": true,
+            }));
+        }
+        let live = context.backend.sessions(
+            &context.key.id,
+            context.auth,
+            &context.state_file,
+            &self.shutdown,
+        )?;
+        if let Some(named) =
+            name.and_then(|name| live.iter().find(|s| s.name.as_deref() == Some(name)))
+        {
+            require_same_endpoint(endpoint, &named.endpoint)?;
+        }
+        let orphan = live
+            .iter()
+            .find(|s| s.name.is_none() && s.endpoint == endpoint)
+            .ok_or_else(|| {
+                Error::invalid(
+                    "endpoint",
+                    "endpoint is not an unmanaged runtime for this account",
+                )
+            })?;
+        Ok(json!({
+            "preview": true,
+            "action": "reap_orphan",
+            "account_id": context.key.id,
+            "session": name,
+            "endpoint": endpoint,
+            "hardware": orphan.hardware,
+            "region": orphan.region,
+        }))
+    }
+
+    pub(crate) fn preview_extend_in(
+        &self,
+        ctx: &AccountContext,
+        name: &str,
+        hours: Option<f64>,
+        enforce_due: bool,
+    ) -> Result<Value> {
+        if hours.is_some_and(|h| !h.is_finite() || !(0.25..=24.0).contains(&h)) {
+            return Err(Error::invalid("hours", "expected 0.25–24 hours"));
+        }
+        let live = self.live_named_session(ctx, name, &self.shutdown)?;
+        Ok(json!({
+            "preview": true,
+            "action": "extend",
+            "account_id": ctx.key.id,
+            "session": name,
+            "endpoint": live.endpoint,
+            "hours": hours.unwrap_or(2.0),
+            "enforce_due": enforce_due,
+        }))
+    }
+
     pub fn stop_session(self: &Arc<Self>, name: &str) -> Result<bool> {
         let context = self.pin_action_context(Some(name), None, None, None, true)?;
         self.stop_session_in(context, name)
@@ -540,41 +650,30 @@ impl ColabCoordinator {
             let file = &pinned_file(&ctx, pin.as_ref());
             let backend = ctx.backend.as_ref();
             let account = &ctx.key.id;
-            if action == "extend" && enforce_due {
-                let add_secs = (hours.unwrap_or(2.0) * 3600.0) as u64;
-                let current_remaining = {
-                    let state = self.state.lock().unwrap();
-                    state
-                        .ledger(ctx.key.mode)
-                        .sessions
-                        .iter()
-                        .find(|row| {
-                            row.account_id == *account
-                                && row.is_active()
-                                && (row.endpoint.as_deref() == Some(endpoint.as_str())
-                                    || row.name == name)
-                        })
-                        .and_then(|row| row.watchdog.as_ref())
-                        .filter(|w| w.armed && !w.cancelled)
-                        .and_then(WatchdogState::enforced_deadline_secs)
-                        .map(|deadline| deadline.saturating_sub(now_secs()))
-                };
-                if let Some(remaining) = current_remaining {
-                    if remaining > add_secs {
-                        return Err(Error::new(
-                            ErrorKind::ExtensionNotDue,
-                            format!(
-                                "watchdog still has {}m remaining (longer than the {}m extension); pass force/enforce_due=false to override",
-                                remaining / 60,
-                                add_secs / 60
-                            ),
-                        ));
-                    }
-                }
-            }
             let (previous, idle_timeout_secs) = self.update_ledger(ctx.key.mode, |ledger| {
                 let row = ledger.target_mut(account, name, Some(&endpoint));
                 if let Some(row) = row {
+                    if action == "extend" && enforce_due {
+                        let add_secs = (hours.unwrap_or(2.0) * 3600.0) as u64;
+                        let current_remaining = row
+                            .watchdog
+                            .as_ref()
+                            .filter(|w| w.armed && !w.cancelled)
+                            .and_then(WatchdogState::enforced_deadline_secs)
+                            .map(|deadline| deadline.saturating_sub(now_secs()));
+                        if let Some(remaining) = current_remaining {
+                            if remaining > add_secs {
+                                return Err(Error::new(
+                                    ErrorKind::ExtensionNotDue,
+                                    format!(
+                                        "watchdog still has {}m remaining (longer than the {}m extension); pass force/enforce_due=false to override",
+                                        remaining / 60,
+                                        add_secs / 60
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     let previous = row.watchdog.clone();
                     if let Some(watchdog) = &mut row.watchdog {
                         // A process exit during a remote update must not leave a stale armed flag.

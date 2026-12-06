@@ -148,6 +148,21 @@ pub(crate) fn call_tool_json(
     if let Err(error) = validate_arguments(name, args) {
         return err_result(error);
     }
+    if args.get("preview").and_then(Value::as_bool) == Some(true) {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+        let preview_supported = matches!(
+            (name, action),
+            (
+                "colab_session_action",
+                "provision" | "stop" | "reap_orphan" | "exec"
+            ) | ("colab_deploy_action" | "colab_app_plugins", "deploy")
+        );
+        if !preview_supported {
+            return err_result(format!(
+                "preview is not supported for {name} action {action:?}"
+            ));
+        }
+    }
     let context = if let Some(context) = context {
         Some(context)
     } else {
@@ -274,18 +289,7 @@ pub(crate) fn call_tool_json(
                 "stop" => {
                     if preview {
                         let sess = session();
-                        return match account().and_then(|ctx| {
-                            let live = coord.live_named_session(&ctx, sess, &coord.shutdown)?;
-                            Ok(json!({
-                                "preview": true,
-                                "action": "stop",
-                                "account_id": ctx.key.id,
-                                "session": sess,
-                                "endpoint": live.endpoint,
-                                "hardware": live.hardware,
-                                "region": live.region,
-                            }))
-                        }) {
+                        return match account().and_then(|ctx| coord.preview_stop_in(&ctx, sess)) {
                             Ok(val) => ok_result(format!("Preview stop {sess}"), val),
                             Err(e) => err_from(&e),
                         };
@@ -302,17 +306,10 @@ pub(crate) fn call_tool_json(
                     let endpoint = args["endpoint"].as_str().unwrap_or_default();
                     let name = Some(session()).filter(|name| !name.is_empty());
                     if preview {
-                        return match account() {
-                            Ok(ctx) => ok_result(
-                                format!("Preview reap orphan {endpoint}"),
-                                json!({
-                                    "preview": true,
-                                    "action": "reap_orphan",
-                                    "account_id": ctx.key.id,
-                                    "endpoint": endpoint,
-                                    "session": name,
-                                }),
-                            ),
+                        return match account()
+                            .and_then(|ctx| coord.preview_reap_orphan_in(&ctx, name, endpoint))
+                        {
+                            Ok(val) => ok_result(format!("Preview reap orphan {endpoint}"), val),
                             Err(e) => err_from(&e),
                         };
                     }

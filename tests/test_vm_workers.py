@@ -2,6 +2,7 @@ import importlib.util
 import io
 import os
 import stat
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -339,12 +340,22 @@ class WorkerSafety(unittest.TestCase):
             worker.parse_extra_args("--flash-attn --threads 4"),
             ["--flash-attn", "--threads", "4"],
         )
-        # Disallowed server binding / auth overrides fail closed
-        for bad in ["--host 0.0.0.0", "--port=9000", "--api-key secret", "--api-key-file /etc/passwd", "--ssl-key-file /tmp/k"]:
+        # Disallowed server binding / auth overrides fail closed (including underscore forms, CWE-88)
+        for bad in [
+            "--host 0.0.0.0",
+            "--port=9000",
+            "--api-key secret",
+            "--api_key secret",
+            "--api_key=secret",
+            "--api-key-file /etc/passwd",
+            "--api_key_file=/etc/passwd",
+            "--ssl-key-file /tmp/k",
+            "--ssl_key_file /tmp/k",
+        ]:
             with self.assertRaises(RuntimeError, msg=f"expected rejection for {bad}"):
                 worker.parse_extra_args(bad)
 
-        # pick_mmproj selects matching precision or explicit filename
+        # pick_mmproj selects matching precision, allows auto/none when empty, and rejects missing explicit choice
         mm = [
             ("mmproj-F16.gguf", 500_000_000),
             ("mmproj-BF16.gguf", 480_000_000),
@@ -353,6 +364,41 @@ class WorkerSafety(unittest.TestCase):
         self.assertEqual(worker.pick_mmproj(mm, "auto")[0], "mmproj-F16.gguf")
         self.assertEqual(worker.pick_mmproj(mm, "Q8_0")[0], "mmproj-Q8_0.gguf")
         self.assertIsNone(worker.pick_mmproj(mm, "none"))
+        self.assertIsNone(worker.pick_mmproj([], "auto"))
+        self.assertIsNone(worker.pick_mmproj([], "none"))
+        with self.assertRaises(RuntimeError):
+            worker.pick_mmproj([], "Q8_0")
+
+        # Per-candidate GGUF header metadata is used instead of reusing the smallest variant's header
+        tree = [
+            {"type": "file", "path": "model-Q8_0.gguf", "size": 4 * 1024**3},
+            {"type": "file", "path": "model-Q4_K_M.gguf", "size": 2 * 1024**3},
+        ]
+        headers_by_path = {
+            "model-Q8_0.gguf": {
+                "general.architecture": "qwen3",
+                "qwen3.block_count": 32,
+                "qwen3.attention.head_count_kv": 8,
+                "qwen3.attention.key_length": 128,
+                "qwen3.context_length": 16384,
+                "qwen3.nextn_predict_layers": 1,
+            },
+            "model-Q4_K_M.gguf": {
+                "general.architecture": "qwen3",
+                "qwen3.block_count": 32,
+                "qwen3.attention.head_count_kv": 8,
+                "qwen3.attention.key_length": 128,
+                "qwen3.context_length": 65536,
+            },
+        }
+        with (
+            patch.object(worker, "hf_get_json", return_value=tree),
+            patch.object(worker, "read_gguf_header", side_effect=lambda _r, p: headers_by_path[p]),
+        ):
+            picked = worker.pick_gguf_files("org/model", 24000, "Q8_0")
+            self.assertEqual(picked["quant"], "Q8_0")
+            self.assertEqual(picked["ctx"], 16384)
+            self.assertTrue(picked["has_mtp"])
 
         # Synthetic GGUF v3 header metadata parsing + kv_params calculation
         import struct
@@ -415,18 +461,79 @@ class WorkerSafety(unittest.TestCase):
         with self.assertRaises(ValueError):
             nb_worker.parse_parameters('{"bad-ident": 1}')
 
-        # Parameter injection updates # @param form fields and appends remaining params
+        # Parameter injection updates # @param form fields (ignoring strings) and injects after tagged cell
         cells = [
             {
                 "cell_type": "code",
                 "metadata": {"tags": ["parameters"]},
-                "source": "lr = 0.1 # @param {type:\"number\"}\n",
+                "source": (
+                    'lr = 0.1 # @param {type:"number"}\n'
+                    'msg = "keep # @param text"  # @param {type:"string"}\n'
+                    'note = "literal # @param only"\n'
+                    "seed = 0\n"
+                ),
             }
         ]
-        nb_worker.set_parameters(cells, {"lr": 0.005, "seed": 42}, lambda src: {"cell_type": "code", "metadata": {}, "source": src})
-        combined = "".join(c["source"] if isinstance(c["source"], str) else "".join(c["source"]) for c in cells)
-        self.assertIn("lr = 0.005", combined)
-        self.assertIn("seed = 42", combined)
+        nb_worker.set_parameters(
+            cells,
+            {"lr": 0.005, "msg": "updated", "note": "injected", "seed": 42},
+            lambda src: {"cell_type": "code", "metadata": {"tags": ["injected-parameters"]}, "source": src},
+        )
+        self.assertEqual(len(cells), 2)
+        self.assertIn("lr = 0.005", cells[0]["source"])
+        self.assertIn("msg = 'updated'", cells[0]["source"])
+        self.assertIn('note = "literal # @param only"', cells[0]["source"])
+        self.assertIn("seed = 0", cells[0]["source"])
+        self.assertIn("seed = 42", cells[1]["source"])
+        self.assertIn("note = 'injected'", cells[1]["source"])
+
+        # Duplicate 'parameters'-tagged cells must fail closed when injecting parameters
+        dup_cells = [
+            {"cell_type": "code", "metadata": {"tags": ["parameters"]}, "source": "seed = 0\n"},
+            {"cell_type": "code", "metadata": {"tags": ["parameters"]}, "source": "seed = 1\n"},
+        ]
+        with self.assertRaises(ValueError):
+            nb_worker.set_parameters(
+                dup_cells,
+                {"seed": 42},
+                lambda src: {"cell_type": "code", "metadata": {"tags": ["injected-parameters"]}, "source": src},
+            )
+
+        # CWE-59: _confined_open blocks symlink escapes while permitting regular files under root
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "outputs"
+            root.mkdir()
+            outside = Path(td) / "secret.txt"
+            outside.write_text("top-secret", encoding="utf-8")
+            good_file = root / "report.txt"
+            good_file.write_text("ok", encoding="utf-8")
+            sym_file = root / "leak.txt"
+            os.symlink(outside, sym_file)
+            sub_dir = Path(td) / "outside_dir"
+            sub_dir.mkdir()
+            (sub_dir / "nested.txt").write_text("nope", encoding="utf-8")
+            sym_dir = root / "sub"
+            os.symlink(sub_dir, sym_dir)
+
+            kind, _resolved, fh = nb_worker._confined_open(str(root), str(good_file))
+            self.assertEqual(kind, "file")
+            with fh:
+                self.assertEqual(fh.read(), b"ok")
+            for escaped in (sym_file, sym_dir / "nested.txt", outside):
+                with self.assertRaises((PermissionError, OSError), msg=f"CWE-59: accepted {escaped}"):
+                    nb_worker._confined_open(str(root), str(escaped))
+
+            # save_html treats write_atomic OSError as optional export failure and removes stale files
+            html_path = str(root / "out.html")
+            Path(html_path).write_text("partial", encoding="utf-8")
+            fake_exporter = MagicMock()
+            fake_exporter.return_value.from_notebook_node.return_value = ("<html>ok</html>", {})
+            with (
+                patch.dict(sys.modules, {"nbconvert": Mock(HTMLExporter=fake_exporter)}),
+                patch.object(nb_worker, "write_atomic", side_effect=OSError("disk full")),
+            ):
+                self.assertFalse(nb_worker.save_html({}, html_path))
+                self.assertFalse(Path(html_path).exists())
 
         # Secret redaction
         with patch.object(nb_worker, "SECRETS", ["top-secret-token-xyz"]):

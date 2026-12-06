@@ -147,25 +147,21 @@ pub struct DriveCheck {
 }
 
 pub fn parse_check(v: &Value) -> Result<DriveCheck> {
-    let listed = |key: &str| {
-        let items: Vec<&str> = v
-            .get(key)
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        if items.is_empty() {
-            "nothing".to_owned()
-        } else {
-            items.join("; ")
-        }
-    };
-    let seen = format!(
-        "mount table on Drive: {}; {MOUNT_POINT} holds: {}",
-        listed("mounts"),
-        listed("entries")
-    );
     let mounted = v.get("mounted").and_then(Value::as_bool);
     let folder = v.get("folder").and_then(Value::as_str);
+    let has_drive_mount = v
+        .get("mounts")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    let seen = format!(
+        "mount_entry={}, expected_folder={}",
+        if has_drive_mount { "present" } else { "absent" },
+        if folder.is_some() {
+            "present"
+        } else {
+            "missing"
+        }
+    );
     match (mounted, folder) {
         (Some(true), Some(folder)) => Ok(DriveCheck {
             folder: Some(folder.to_owned()),
@@ -348,8 +344,18 @@ pub fn connect_drive(
         let mut unsupported_msg: Option<String> = None;
         let mut diag_lines: Vec<String> = Vec::new();
         let mut sent_cancel = false;
+        let mut readers_open = true;
 
-        loop {
+        let kill_and_reap = |mut child: std::process::Child| {
+            kill_process_group(&mut child);
+            let _ = thread::Builder::new()
+                .name("colab-drive-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        };
+
+        let exit_status = loop {
             if cancel.is_cancelled() && !sent_cancel {
                 sent_cancel = true;
                 if let Some(mut s) = stdin.take() {
@@ -371,7 +377,7 @@ pub fn connect_drive(
                         let _ = writeln!(s, "cancel");
                         let _ = s.flush();
                     }
-                    kill_process_group(&mut child);
+                    kill_and_reap(child);
                     return Err(Error::new(
                         ErrorKind::DriveNotConnected,
                         "timed out waiting for Google Drive consent confirmation",
@@ -379,63 +385,82 @@ pub fn connect_drive(
                 }
             }
             if started.elapsed() >= ATTEMPT_LIMIT {
-                kill_process_group(&mut child);
+                kill_and_reap(child);
                 return Err(Error::new(
                     ErrorKind::DriveNotConnected,
                     "colab drivemount timed out",
                 ));
             }
-            match rx.recv_timeout(Duration::from_millis(80)) {
-                Ok((is_stdout, line)) => {
-                    let trimmed = line.trim();
-                    if is_stdout {
-                        if let Some(url) = trimmed.strip_prefix(CONSENT).map(str::trim) {
-                            if !url.is_empty() {
-                                waiting =
-                                    Some((consents.wait(account_id, session), Instant::now()));
-                                on_step(DriveStep::Consent {
-                                    url: url.to_owned(),
-                                });
+            if readers_open {
+                match rx.recv_timeout(Duration::from_millis(80)) {
+                    Ok((is_stdout, line)) => {
+                        let trimmed = line.trim();
+                        if is_stdout {
+                            if let Some(url) = trimmed.strip_prefix(CONSENT).map(str::trim) {
+                                if !url.is_empty() {
+                                    waiting =
+                                        Some((consents.wait(account_id, session), Instant::now()));
+                                    on_step(DriveStep::Consent {
+                                        url: url.to_owned(),
+                                    });
+                                }
+                                continue;
                             }
-                            continue;
+                            if trimmed.starts_with(REQUESTED) || trimmed.starts_with(HANDED_OVER) {
+                                on_handed_over();
+                                continue;
+                            }
+                            if trimmed.starts_with(NOT_HANDED_OVER) {
+                                missed = true;
+                                continue;
+                            }
+                            if trimmed.starts_with(CANCELLED) {
+                                kill_and_reap(child);
+                                return Err(Error::new(
+                                    ErrorKind::Cancelled,
+                                    "Google Drive connection cancelled",
+                                ));
+                            }
+                            if let Some(why) = trimmed.strip_prefix(FAILED) {
+                                failed_msg = Some(why.trim().to_owned());
+                                continue;
+                            }
+                            if trimmed.starts_with(UNSUPPORTED) {
+                                unsupported_msg = Some(trimmed.to_owned());
+                                continue;
+                            }
                         }
-                        if trimmed.starts_with(REQUESTED) || trimmed.starts_with(HANDED_OVER) {
-                            on_handed_over();
-                            continue;
-                        }
-                        if trimmed.starts_with(NOT_HANDED_OVER) {
-                            missed = true;
-                            continue;
-                        }
-                        if trimmed.starts_with(CANCELLED) {
-                            kill_process_group(&mut child);
-                            return Err(Error::new(
-                                ErrorKind::Cancelled,
-                                "Google Drive connection cancelled",
-                            ));
-                        }
-                        if let Some(why) = trimmed.strip_prefix(FAILED) {
-                            failed_msg = Some(why.trim().to_owned());
-                            continue;
-                        }
-                        if trimmed.starts_with(UNSUPPORTED) {
-                            unsupported_msg = Some(trimmed.to_owned());
-                            continue;
+                        if !trimmed.is_empty() {
+                            diag_lines.push(trimmed.to_owned());
                         }
                     }
-                    if !trimmed.is_empty() {
-                        diag_lines.push(trimmed.to_owned());
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Ok(Some(st)) = child.try_wait() {
+                            break st;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        readers_open = false;
+                        if let Ok(Some(st)) = child.try_wait() {
+                            break st;
+                        }
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Ok(Some(_)) = child.try_wait() {
-                        break;
-                    }
+            } else {
+                if let Ok(Some(st)) = child.try_wait() {
+                    break st;
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                if cancel.is_cancelled() {
+                    kill_and_reap(child);
+                    return Err(Error::new(
+                        ErrorKind::Cancelled,
+                        "Google Drive connection cancelled",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
             }
-        }
-        let status = child.wait().ok().and_then(|s| s.code());
+        };
+        let status = exit_status.code();
         if cancel.is_cancelled() {
             return Err(Error::new(
                 ErrorKind::Cancelled,
@@ -524,10 +549,16 @@ mod tests {
             "mounted": true,
             "folder": null,
             "mounts": ["drive /content/drive fuse.drive rw 0 0"],
-            "entries": []
+            "entries": ["PrivateClientFolder", "SecretTaxDocs"]
         }))
         .unwrap_err();
         assert_eq!(broken.kind, ErrorKind::DriveNotConnected);
+        assert!(
+            !broken.message.contains("PrivateClientFolder")
+                && !broken.message.contains("SecretTaxDocs"),
+            "CWE-209: Drive check error must not leak unrelated directory names: {}",
+            broken.message
+        );
     }
 
     #[test]
@@ -540,19 +571,6 @@ mod tests {
         let handed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let handed_rec = handed.clone();
 
-        let confirm_thread = thread::spawn(move || {
-            for _ in 0..40 {
-                if consents_confirm.has_pending(ADC_ACCOUNT_ID, "c-g4-train") {
-                    consents_confirm
-                        .confirm(ADC_ACCOUNT_ID, "c-g4-train")
-                        .unwrap();
-                    return;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            panic!("consent was never requested");
-        });
-
         let folder = connect_drive(
             &Host::denied(),
             &mock,
@@ -562,12 +580,18 @@ mod tests {
             "c-g4-train",
             &[],
             &consents,
-            &|step| steps_rec.lock().unwrap().push(step),
+            &|step| {
+                if matches!(step, DriveStep::Consent { .. }) {
+                    consents_confirm
+                        .confirm(ADC_ACCOUNT_ID, "c-g4-train")
+                        .unwrap();
+                }
+                steps_rec.lock().unwrap().push(step);
+            },
             &|| handed_rec.store(true, std::sync::atomic::Ordering::SeqCst),
             &CancelToken::new(),
         )
         .unwrap();
-        confirm_thread.join().unwrap();
         assert_eq!(folder, "/content/drive/MyDrive");
         assert!(handed.load(std::sync::atomic::Ordering::SeqCst));
         let recorded = steps.lock().unwrap();

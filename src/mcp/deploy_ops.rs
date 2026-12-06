@@ -32,8 +32,10 @@ impl ColabCoordinator {
     }
 
     pub fn reload_plugins(&self) -> Arc<Vec<InstalledPlugin>> {
+        let fp_before = self.plugin_store.fingerprint();
         let catalog = self.plugin_store.scan();
-        let fp = self.plugin_store.fingerprint();
+        let fp_after = self.plugin_store.fingerprint();
+        let fp = (fp_after == fp_before).then_some(fp_after);
         let plugins = Arc::new(catalog.plugins);
         let errors = Arc::new(catalog.errors);
         {
@@ -47,14 +49,16 @@ impl ColabCoordinator {
     }
 
     pub(super) fn reload_plugins_if_changed(&self) -> bool {
-        let fp = self.plugin_store.fingerprint();
+        let fp_before = self.plugin_store.fingerprint();
         {
             let state = self.state.lock().unwrap();
-            if state.plugins_fingerprint == fp {
+            if state.plugins_fingerprint.as_ref() == Some(&fp_before) {
                 return false;
             }
         }
         let catalog = self.plugin_store.scan();
+        let fp_after = self.plugin_store.fingerprint();
+        let fp = (fp_after == fp_before).then_some(fp_after);
         let mut state = self.state.lock().unwrap();
         state.plugins.set(catalog.plugins);
         state.plugin_errors.set(catalog.errors);
@@ -315,7 +319,11 @@ impl ColabCoordinator {
                     if spawn_res.is_err() {
                         self.update_run(&run_id, |entry| {
                             entry.worker_active = false;
-                            entry.info.message = "Recovered — reopen your local ports.".into();
+                            if entry.info.state == "running" {
+                                entry.needs_recovery_check = true;
+                                entry.info.message =
+                                    "Recovered — retrying status check on next refresh.".into();
+                            }
                         });
                     }
                 }
@@ -394,6 +402,7 @@ impl ColabCoordinator {
             ));
         }
         let (_env, secrets) = plugin.manifest.resolve_inputs(&inputs, token.as_deref())?;
+        let mut seen_ports = BTreeSet::new();
         let endpoints = plugin
             .manifest
             .endpoints
@@ -405,6 +414,12 @@ impl ColabCoordinator {
                     .ok_or_else(|| {
                         Error::invalid("port", "plugin endpoint requires a valid non-reserved port")
                     })?;
+                if !seen_ports.insert(port) {
+                    return Err(Error::invalid(
+                        "port",
+                        "plugin endpoints resolve to duplicate VM ports",
+                    ));
+                }
                 Ok(serde_json::json!({
                     "id": ep.id,
                     "label": ep.label.get(&settings.locale),

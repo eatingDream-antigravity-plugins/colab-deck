@@ -74,12 +74,39 @@ pub struct CtlGlobalArgs {
     pub rest: Vec<String>,
 }
 
-/// Extract `--data-dir`, `--mock`, `--real` anywhere in `args`, leaving the remaining tokens intact.
+fn is_subcommand_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--name"
+            | "--accelerator"
+            | "--gpu"
+            | "--min-vram-mib"
+            | "--max-attempts"
+            | "--max-wait-secs"
+            | "--wait-for-capacity-secs"
+            | "--max-runtime-secs"
+            | "--idle-timeout-secs"
+            | "--max-spend-cu"
+            | "--min-balance-cu"
+            | "--account"
+            | "--code"
+            | "--file"
+            | "--session"
+            | "--input"
+            | "--hours"
+    )
+}
+
+/// Extract `--data-dir`, `--mock`, `--real` outside option values, leaving the remaining tokens intact.
 pub fn split_global_flags(args: &[String]) -> Result<CtlGlobalArgs> {
     let mut out = CtlGlobalArgs::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--" => {
+                out.rest.extend(args[i..].iter().cloned());
+                break;
+            }
             "--data-dir" => {
                 let val = args
                     .get(i + 1)
@@ -95,6 +122,15 @@ pub fn split_global_flags(args: &[String]) -> Result<CtlGlobalArgs> {
             "--real" => {
                 out.force_mock = Some(false);
                 i += 1;
+            }
+            flag if is_subcommand_value_flag(flag) => {
+                out.rest.push(args[i].clone());
+                if let Some(val) = args.get(i + 1) {
+                    out.rest.push(val.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
             _ => {
                 out.rest.push(args[i].clone());
@@ -383,8 +419,32 @@ fn cmd_stop(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
     }
     let target =
         target.ok_or_else(|| Error::invalid("stop", "missing session name or endpoint"))?;
-    let _ = coord.refresh(true);
     let cross = account_id.is_some();
+    if !yes {
+        let ctx = coord.pin_action_context_with_cross(
+            (!orphan).then_some(target.as_str()),
+            orphan.then_some(target.as_str()),
+            account_id.as_deref(),
+            None,
+            true,
+            cross,
+        )?;
+        let mut preview = if orphan {
+            coord.preview_reap_orphan_in(&ctx, None, &target)?
+        } else {
+            coord.preview_stop_in(&ctx, &target)?
+        };
+        if let Some(obj) = preview.as_object_mut() {
+            obj.insert("target".into(), Value::String(target));
+            obj.insert("orphan".into(), Value::Bool(orphan));
+            obj.insert(
+                "hint".into(),
+                Value::String("Re-run with --yes to stop this runtime.".into()),
+            );
+        }
+        return Ok(preview);
+    }
+    let _ = coord.refresh(true);
     let ctx = coord.pin_action_context_with_cross(
         (!orphan).then_some(target.as_str()),
         orphan.then_some(target.as_str()),
@@ -393,16 +453,6 @@ fn cmd_stop(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
         true,
         cross,
     )?;
-    if !yes {
-        return Ok(json!({
-            "preview": true,
-            "action": if orphan { "reap_orphan" } else { "stop" },
-            "target": target,
-            "account_id": account_id,
-            "orphan": orphan,
-            "hint": "Re-run with --yes to stop this runtime.",
-        }));
-    }
     let res = if orphan {
         coord.reap_orphan_in(ctx, None, &target)?
     } else {
@@ -476,9 +526,8 @@ fn cmd_exec(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
         })?,
         (None, None) => return Err(Error::invalid("exec", "pass --code TEXT or --file PATH")),
     };
-    let _ = coord.refresh(true);
-    let ctx = coord.pin_action_context(Some(&session), None, None, None, false)?;
     if !yes {
+        let ctx = coord.pin_action_context(Some(&session), None, None, None, false)?;
         let mut preview = coord.preview_code_exec_in(&ctx, &session, language, &payload)?;
         if let Some(obj) = preview.as_object_mut() {
             obj.insert(
@@ -488,6 +537,8 @@ fn cmd_exec(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
         }
         return Ok(preview);
     }
+    let _ = coord.refresh(true);
+    let ctx = coord.pin_action_context(Some(&session), None, None, None, false)?;
     let run = coord.start_code_exec_in(ctx, &session, language, payload)?;
     if !wait {
         return Ok(json!({ "started": true, "exec": run }));
@@ -568,9 +619,8 @@ fn cmd_deploy(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
         }
     }
     let plugin_id = plugin_id.ok_or_else(|| Error::invalid("deploy", "missing plugin_id"))?;
-    let _ = coord.refresh(true);
-    let ctx = coord.pin_action_context(session.as_deref(), None, None, None, false)?;
     if !yes {
+        let ctx = coord.pin_action_context(session.as_deref(), None, None, None, false)?;
         let mut preview = coord.preview_deploy_in(
             &ctx,
             &plugin_id,
@@ -587,6 +637,8 @@ fn cmd_deploy(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
         }
         return Ok(preview);
     }
+    let _ = coord.refresh(true);
+    let ctx = coord.pin_action_context(session.as_deref(), None, None, None, false)?;
     let run = coord.deploy_plugin_in(
         ctx,
         &plugin_id,
@@ -708,18 +760,19 @@ fn cmd_extend(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
         }
     }
     let session = session.ok_or_else(|| Error::invalid("extend", "missing session name"))?;
+    if !yes {
+        let ctx = coord.pin_action_context(Some(&session), None, None, None, false)?;
+        let mut preview = coord.preview_extend_in(&ctx, &session, hours, !force)?;
+        if let Some(obj) = preview.as_object_mut() {
+            obj.insert(
+                "hint".into(),
+                Value::String("Re-run with --yes to extend the VM watchdog.".into()),
+            );
+        }
+        return Ok(preview);
+    }
     let _ = coord.refresh(true);
     let ctx = coord.pin_action_context(Some(&session), None, None, None, false)?;
-    if !yes {
-        return Ok(json!({
-            "preview": true,
-            "action": "extend",
-            "session": session,
-            "hours": hours.unwrap_or(2.0),
-            "enforce_due": !force,
-            "hint": "Re-run with --yes to extend the VM watchdog.",
-        }));
-    }
     let wd = coord.watchdog_action_checked(ctx, &session, "extend", hours, !force)?;
     Ok(json!({ "watchdog": wd, "session": session }))
 }
@@ -747,6 +800,15 @@ mod tests {
         assert_eq!(parsed.force_mock, Some(true));
         assert_eq!(parsed.data_dir, Some(PathBuf::from("/tmp/test-colab")));
         assert_eq!(parsed.rest, vec!["start", "--accelerator", "G4"]);
+
+        // Values of subcommand flags like --code or --file must NOT be misinterpreted as global flags.
+        let code_args: Vec<String> = ["--mock", "exec", "s1", "--code", "--real"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed_code = split_global_flags(&code_args).unwrap();
+        assert_eq!(parsed_code.force_mock, Some(true));
+        assert_eq!(parsed_code.rest, vec!["exec", "s1", "--code", "--real"]);
     }
 
     #[test]
@@ -801,6 +863,13 @@ mod tests {
         .unwrap();
         assert_eq!(deploy_preview["preview"], true);
         assert_eq!(deploy_preview["plugin_id"], "notebook-job");
+
+        let stop_preview =
+            run_ctl_with_coordinator(&args(&["stop", "c-g4-train"]), &coord).unwrap();
+        assert_eq!(stop_preview["preview"], true);
+        assert_eq!(stop_preview["account_id"], "adc-default");
+        assert!(stop_preview["endpoint"].as_str().is_some());
+        assert!(run_ctl_with_coordinator(&args(&["stop", "does-not-exist"]), &coord).is_err());
 
         let extend_err = run_ctl_with_coordinator(
             &args(&["extend", "c-g4-train", "--hours", "1", "--yes"]),
