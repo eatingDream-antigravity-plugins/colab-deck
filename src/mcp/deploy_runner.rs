@@ -17,6 +17,25 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+const SERVICE_STARTUP_TIMEOUT_SECS: u64 = 3600;
+const BATCH_UNLIMITED_POLL_TIMEOUT_SECS: u64 = 86_400;
+const BATCH_POLL_BUFFER_SECS: u64 = 300;
+
+/// Compute the poll deadline for a plugin run:
+/// - Non-batch services keep a fixed 1h startup timeout.
+/// - Batch jobs coordinate with the active runtime's finite `max_runtime_secs` (+ 5m buffer),
+///   falling back to a 24h safety cap only when unlimited or untracked.
+pub(super) fn batch_poll_timeout(batch: bool, max_runtime_secs: Option<u64>) -> Duration {
+    if !batch {
+        return Duration::from_secs(SERVICE_STARTUP_TIMEOUT_SECS);
+    }
+    let secs = match max_runtime_secs.filter(|&s| s > 0) {
+        Some(limit) => limit.saturating_add(BATCH_POLL_BUFFER_SECS),
+        None => BATCH_UNLIMITED_POLL_TIMEOUT_SECS,
+    };
+    Duration::from_secs(secs)
+}
+
 impl ColabCoordinator {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_deploy(
@@ -61,7 +80,14 @@ impl ColabCoordinator {
             self.with_endpoint(&ctx.key, &endpoint, || {
                 cancel.check()?;
                 let pin = self.pin_named_state(ctx, name, &endpoint)?.map(Arc::new);
-                self.register_deploy(ctx, &run.info, &endpoint, true, run.had_secrets)?;
+                self.register_deploy_with_batch(
+                    ctx,
+                    &run.info,
+                    &endpoint,
+                    true,
+                    run.had_secrets,
+                    run.batch,
+                )?;
                 run.pinned = pin.clone();
                 self.update_run(rid, |r| r.pinned = pin);
                 Ok(())
@@ -303,6 +329,25 @@ impl ColabCoordinator {
         }
     }
 
+    fn active_runtime_max_secs(&self, run: &ManagedRun) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        let ledger = state.ledger(run.context.key.mode);
+        let account = &run.context.key.id;
+        let endpoint = run.info.endpoint.as_deref();
+        ledger
+            .sessions
+            .iter()
+            .find(|s| {
+                s.account_id == *account
+                    && s.is_active()
+                    && match endpoint {
+                        Some(ep) => s.endpoint.as_deref() == Some(ep),
+                        None => s.name == run.info.session,
+                    }
+            })
+            .and_then(|s| s.policy.max_runtime_secs)
+    }
+
     fn poll_deploy_until_ready(
         &self,
         run: &ManagedRun,
@@ -317,14 +362,25 @@ impl ColabCoordinator {
         let name = &run.info.session;
         let rid = &run.info.run_id;
         let mut failures = 0;
-        let deadline = Instant::now() + Duration::from_secs(3600);
+        let started = Instant::now();
         loop {
             wait_for(cancel, Duration::from_secs(3))?;
-            if Instant::now() >= deadline {
-                return Err(
-                    Error::new(ErrorKind::ExecTimeout, "plugin deployment timed out")
-                        .with("deploy_deadline", true),
-                );
+            let timeout = batch_poll_timeout(
+                run.batch,
+                run.batch
+                    .then(|| self.active_runtime_max_secs(run))
+                    .flatten(),
+            );
+            if started.elapsed() >= timeout {
+                return Err(Error::new(
+                    ErrorKind::ExecTimeout,
+                    if run.batch {
+                        "batch plugin job timed out"
+                    } else {
+                        "plugin deployment timed out"
+                    },
+                )
+                .with("deploy_deadline", true));
             }
             cancel.check()?;
             let reply = poll_vm_run_with_policy(
@@ -666,5 +722,148 @@ impl ColabCoordinator {
             }
         }
         Ok((true, snapshot))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::Host;
+    use crate::plugins::PluginRunInfo;
+    use crate::sessions::{SpendMeterState, TrackedSession};
+    use crate::settings::{Accelerator, GuardPolicy};
+    use crate::util::{CancelToken, PrivateDir};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn batch_poll_timeout_keeps_service_1h_and_scales_batch_with_runtime_limit() {
+        // Non-batch services always stay capped at the 1h startup timeout.
+        assert_eq!(batch_poll_timeout(false, None), Duration::from_secs(3600));
+        assert_eq!(
+            batch_poll_timeout(false, Some(28_800)),
+            Duration::from_secs(3600)
+        );
+
+        // Batch jobs exceed 1h when runtime allows (default 2h -> 2h + 5m buffer).
+        assert_eq!(
+            batch_poll_timeout(true, Some(7200)),
+            Duration::from_secs(7500)
+        );
+        assert!(batch_poll_timeout(true, Some(7200)) > Duration::from_secs(3600));
+
+        // Unlimited / untracked batch jobs fall back to 24h safety cap.
+        assert_eq!(batch_poll_timeout(true, None), Duration::from_secs(86_400));
+        assert_eq!(
+            batch_poll_timeout(true, Some(0)),
+            Duration::from_secs(86_400)
+        );
+
+        // Shorter bounded runtimes still get the small buffer.
+        assert_eq!(
+            batch_poll_timeout(true, Some(1800)),
+            Duration::from_secs(2100)
+        );
+
+        // Finite limits exceeding 24h are NOT truncated to the 24h unlimited fallback.
+        assert_eq!(
+            batch_poll_timeout(true, Some(100_000)),
+            Duration::from_secs(100_300)
+        );
+
+        // Extremely large runtime limits saturate cleanly without overflow.
+        assert_eq!(
+            batch_poll_timeout(true, Some(u64::MAX)),
+            Duration::from_secs(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn batch_run_reads_active_runtime_max_secs_from_ledger_and_persists_batch_flag() {
+        let root = PrivateDir::new(&std::env::temp_dir(), "batch-deploy-timeout").unwrap();
+        let coord =
+            ColabCoordinator::with_host(root.path().to_owned(), Some(false), Host::denied());
+        let ctx = coord.active_context().unwrap();
+        let endpoint = "ep-batch-timeout";
+        coord
+            .update_ledger(ctx.key.mode, |ledger| {
+                ledger.record_session(TrackedSession {
+                    name: "c-t4-batch".into(),
+                    account_id: ctx.key.id.clone(),
+                    endpoint: Some(endpoint.into()),
+                    generation: 0,
+                    allocation: None,
+                    is_orphan: false,
+                    hardware: Some("T4".into()),
+                    accelerator: Accelerator::T4,
+                    high_mem: false,
+                    gpu: None,
+                    vram_mib: None,
+                    region: None,
+                    drive_connected_at: None,
+                    policy: GuardPolicy {
+                        max_runtime_secs: Some(14_400),
+                        ..GuardPolicy::unlimited()
+                    },
+                    spend: SpendMeterState::new(now_secs()),
+                    watchdog: None,
+                    stopped: None,
+                    pending_stop: None,
+                    measured_rate_cu_per_hour: None,
+                    below_spec: false,
+                });
+                Ok(())
+            })
+            .unwrap();
+        let info = PluginRunInfo {
+            run_id: "run-batch-1".into(),
+            plugin_id: "notebook-job".into(),
+            session: "c-t4-batch".into(),
+            created: true,
+            endpoint: Some(endpoint.into()),
+            state: "running".into(),
+            stage: Some("run".into()),
+            progress: Some(0.5),
+            message: "running".into(),
+            outputs: BTreeMap::new(),
+            log_tail: Vec::new(),
+            endpoints: Vec::new(),
+            started_at_secs: now_secs(),
+            drive_step: None,
+            drive_consent_url: None,
+        };
+        coord
+            .register_deploy_with_batch(&ctx, &info, endpoint, true, false, true)
+            .unwrap();
+        let run = ManagedRun {
+            context: ctx,
+            info,
+            cancel: CancelToken::new(),
+            pinned: None,
+            worker_active: true,
+            needs_recovery_check: false,
+            had_secrets: false,
+            batch: true,
+        };
+        assert_eq!(coord.active_runtime_max_secs(&run), Some(14_400));
+        assert_eq!(
+            batch_poll_timeout(run.batch, coord.active_runtime_max_secs(&run)),
+            Duration::from_secs(14_700)
+        );
+        coord.shutdown();
+
+        // Recovery preserves batch = true from persisted DeployRunMetadata.
+        let restarted =
+            ColabCoordinator::with_host(root.path().to_owned(), Some(false), Host::denied());
+        let restored = restarted
+            .state
+            .lock()
+            .unwrap()
+            .runs
+            .iter()
+            .find(|r| r.info.run_id == "run-batch-1")
+            .cloned()
+            .expect("restored batch run");
+        assert!(restored.batch);
+        restarted.shutdown();
     }
 }
