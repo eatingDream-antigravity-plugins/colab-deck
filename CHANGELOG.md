@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.6.0](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.5.0...v0.6.0) (2026-12-06)
+
+
+### Features
+
+* **code-exec:** durable ledger persistence, unconfirmed recovery, and stable PGID tracking ([#64](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/64)) ([f722fac](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/f722fac70cce1837122fd72a95853198a9d8fc18))
+* **ctl:** enforce foreground execution, passive previews, in-process Drive consent, and pinned stop targets ([#65](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/65)) ([6212d02](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/6212d02742ca2eac67a5dfaa6348e254e78bbff2))
+* **notebook-job:** decouple batch poll timeout, isolate run outputs, and couple heartbeat to progress ([#63](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/63)) ([2f904fc](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/2f904fcd9daa23de9088acdf2a78b88882d8b593))
+
+
+### Bug Fixes
+
+* harden security boundaries and fix confirmed CodeRabbit bugs ([#61](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/61)) ([f2d0de3](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/f2d0de30503e1e128b8186eda0d761f7cf88405c))
+
 ## [0.5.0](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.4.5...v0.5.0) (2026-12-06)
 
 
