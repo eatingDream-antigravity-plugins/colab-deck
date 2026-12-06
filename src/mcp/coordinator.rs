@@ -183,11 +183,7 @@ impl ColabCoordinator {
         let fp_before = plugin_store.fingerprint();
         let catalog = plugin_store.scan();
         let fp_after = plugin_store.fingerprint();
-        let plugins_fingerprint = if fp_after == fp_before {
-            fp_after
-        } else {
-            Vec::new()
-        };
+        let plugins_fingerprint = (fp_after == fp_before).then_some(fp_after);
         let plugins = Versioned::new(catalog.plugins);
         let plugin_errors = Versioned::new(catalog.errors);
         let (refresh_signal, refresh_requests) = mpsc::sync_channel(1);

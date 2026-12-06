@@ -196,7 +196,13 @@ impl ColabCoordinator {
                 }
                 ep.local_url = None;
             }
+            let is_deploy_deadline = error
+                .context
+                .get("deploy_deadline")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
             let is_transient_poll = !poll_succeeded
+                && !is_deploy_deadline
                 && matches!(
                     error.kind,
                     ErrorKind::ConnectionLost
@@ -315,10 +321,10 @@ impl ColabCoordinator {
         loop {
             wait_for(cancel, Duration::from_secs(3))?;
             if Instant::now() >= deadline {
-                return Err(Error::new(
-                    ErrorKind::ExecTimeout,
-                    "plugin deployment timed out",
-                ));
+                return Err(
+                    Error::new(ErrorKind::ExecTimeout, "plugin deployment timed out")
+                        .with("deploy_deadline", true),
+                );
             }
             cancel.check()?;
             let reply = poll_vm_run_with_policy(

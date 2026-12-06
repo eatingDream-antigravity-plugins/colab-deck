@@ -348,6 +348,7 @@ def pick_gguf_files(repo, vram_mib, requested_quant):
     def variant_meta(v):
         first_shard = v["files"][0][0]
         if first_shard not in header_cache:
+            touch_heartbeat()
             hdr = read_gguf_header(repo, first_shard)
             v_kvb, v_model_ctx, v_has_mtp = kv_params(hdr)
             v_kvb = v_kvb or FALLBACK_KV_BYTES_PER_TOKEN

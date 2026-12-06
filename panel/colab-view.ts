@@ -207,7 +207,7 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
   let auto = true, busy = false, pollT: ReturnType<typeof setTimeout> | null = null, delayMs = 4e3, ewmaRttMs = 0, pollSeq = 0, failCount = 0, down = false, downGen = 0;
   let ready = host.initialReady ? 1 : 0, canTools = host.initialCanCallTools ? 1 : 0, connOk = !!(ready && canTools), epoch = 0, snapEp = -1, destroyed = false;
   let armed: string | null = null, newSessOpen = false, swPrev: { id: string; data: ColabSwitchPreviewData } | null = null, hfModels: ColabHfModel[] = [], hfFit: ColabHfFitResult | null = null;
-  let selPlg = LL, builtPlg: string | null = null, selRepo = "unsloth/Qwen3-32B-GGUF";
+  let selPlg = LL, builtPlg: string | null = null, builtPlgId: string | null = null, selRepo = "unsloth/Qwen3-32B-GGUF";
   let pendingDis: string[] | null = null, pendingPin: string[] | null = null, disSeq = 0, pinSeq = 0;
   let bnr: { k: string; m: string; r?: number; raw?: string | null; key: string } | null = null, bnrRaw = false, dimErr: string | null = null, fbT: ReturnType<typeof setTimeout> | undefined;
 
@@ -475,13 +475,20 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
     );
     let depFlds: [HTMLLabelElement, string | ColabPluginInput, HTMLSelectElement | HTMLInputElement | null][] = [], tSel: HTMLSelectElement | null = null, aSel: HTMLSelectElement | null = null, sofCk: HTMLInputElement | null = null;
     const updDep = (): void => { const ex = !!tSel?.value; if (aSel) aSel.disabled = ex; if (sofCk) sofCk.disabled = ex; T(dRt, ex ? "" : rateTxt(aSel?.value || "G4")); };
-    function buildForm(mf: ColabPluginItem["manifest"]): void {
+    function buildForm(mf: ColabPluginItem["manifest"], prev?: Record<string, unknown>): void {
       fD.replaceChildren(); depFlds = []; tSel = SL({ name: "__session" }); const [tl, al, sl] = [LB(), LB(), LB()];
-      aSel = mkAcc(KA, mf.id === LL ? GPU_ACCS : ACCS); aSel.value = mf.provision?.accelerator || "G4";
-      sofCk = IN({ name: "__sof", type: CK, ck: true }); tSel.onchange = aSel.onchange = updDep;
+      const accOpts = mf.id === LL ? GPU_ACCS : ACCS;
+      aSel = mkAcc(KA, accOpts);
+      const prevAcc = typeof prev?.[KA] === "string" && accOpts.includes(prev[KA] as string) ? (prev[KA] as string) : null;
+      aSel.value = prevAcc || mf.provision?.accelerator || "G4";
+      sofCk = IN({ name: "__sof", type: CK, ck: typeof prev?.__sof === "boolean" ? prev.__sof : true });
+      tSel.onchange = aSel.onchange = updDep;
       fD.append(DV("fi", tl, tSel), DV("fi", al, aSel), DV("rl ck", sofCk, sl)); depFlds.push([tl, "ts", null], [al, "ac", null], [sl, "so", null]);
       for (const inp of mf.inputs || []) {
-        const { id, type: ty, options: opts, required: req } = inp, v = id === "repo" ? selRepo : (inp.default ?? "");
+        const { id, type: ty, options: opts, required: req } = inp;
+        const hasPrev = prev != null && Object.prototype.hasOwnProperty.call(prev, id);
+        let v: unknown = hasPrev ? prev![id] : (id === "repo" ? selRepo : (inp.default ?? ""));
+        if (ty === "select" && opts?.length && !opts.includes(ST(v))) v = inp.default ?? opts[0];
         const ctl = ty === "select" ? SL({ name: id }, ...(opts || []).map((o) => OP(o, o))) : ty === "bool" ? IN({ name: id, type: CK, ck: !!v }) : IN({ name: id, type: ty === NM ? NM : ty === "secret" ? PW : "text", v: ST(v), required: !!req });
         if (ty === "select") ctl.value = ST(v); const lb = LB(); fD.append(ty === "bool" ? DV("rl ck", ctl, lb) : DV("fi", lb, ctl)); depFlds.push([lb, inp, ctl]);
       }
@@ -499,8 +506,17 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
         if (hfModels.length) sync(hfM, hfModels.slice(0, 5), (m) => m.id, () => { const a = SP("mn el"), b = SP(MT), c = BS("", "pr"); return [IT(RW(a, RL(b, c))), a, b, c] as const; }, (r, { id, downloads: dl }) => { T(r[1], id); T(r[2], `↓${dl.toLocaleString()}`); D(r[3], "v", id); L(r[3], "in"); });
         H(fitB, !hfFit); if (hfFit) { T(fitR, hfFit.repo); sync(fitP, hfFit.fits || [], (f) => f.vram_gib, () => [SP(PL0)] as const, (r, { vram_gib: g, fits, quant: q, kv }) => PT(r[0], `${g} GB → ${fits ? `${q} (${kv})` : t("om")}`, fits ? OK : ER)); }
         const plgSig = mf ? JSON.stringify([mf.id, mf.provision?.accelerator || "", (mf.inputs || []).map((x) => [x.id, x.type, !!x.required, x.default ?? null, x.options || null])]) : null;
-        if (mf && plgSig && builtPlg !== plgSig) { builtPlg = plgSig; buildForm(mf); }
-        if (tSel) syncSel(tSel, ss.filter((x) => !x.is_orphan), t("ns"));
+        let savedSession = "";
+        if (mf && plgSig && builtPlg !== plgSig) {
+          const samePlg = builtPlgId === mf.id;
+          const prevVals = samePlg ? formObj(fD) : undefined;
+          savedSession = samePlg && tSel ? tSel.value : "";
+          builtPlg = plgSig; builtPlgId = mf.id; buildForm(mf, prevVals);
+        }
+        if (tSel) {
+          syncSel(tSel, ss.filter((x) => !x.is_orphan), t("ns"));
+          if (savedSession && ss.some((x) => !x.is_orphan && x.display_name === savedSession)) tSel.value = savedSession;
+        }
         for (const [lb, sp, ctl] of depFlds) { T(lb, typeof sp === "string" ? t(sp) : (loc(sp.label) || sp.id)); if (ctl && typeof sp !== "string" && sp.help) A(ctl, "title", loc(sp.help)); }
         updDep(); H(tokP, !s.hf_token_set); HE(emp, rL, runs.length);
         sync(rL, runs, (r) => r.run_id, () => {

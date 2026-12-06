@@ -626,7 +626,7 @@ class ResultsHandler(http.server.SimpleHTTPRequestHandler):
         body = (
             f"<!doctype html><html><head><meta charset='utf-8'><title>Outputs {display}</title></head>"
             f"<body><h2>Outputs {display}</h2><ul>{''.join(rows)}</ul></body></html>"
-        ).encode("utf-8")
+        ).encode("utf-8", errors="replace")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))

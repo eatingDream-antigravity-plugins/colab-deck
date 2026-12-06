@@ -35,11 +35,7 @@ impl ColabCoordinator {
         let fp_before = self.plugin_store.fingerprint();
         let catalog = self.plugin_store.scan();
         let fp_after = self.plugin_store.fingerprint();
-        let fp = if fp_after == fp_before {
-            fp_after
-        } else {
-            Vec::new()
-        };
+        let fp = (fp_after == fp_before).then_some(fp_after);
         let plugins = Arc::new(catalog.plugins);
         let errors = Arc::new(catalog.errors);
         {
@@ -56,17 +52,13 @@ impl ColabCoordinator {
         let fp_before = self.plugin_store.fingerprint();
         {
             let state = self.state.lock().unwrap();
-            if state.plugins_fingerprint == fp_before {
+            if state.plugins_fingerprint.as_ref() == Some(&fp_before) {
                 return false;
             }
         }
         let catalog = self.plugin_store.scan();
         let fp_after = self.plugin_store.fingerprint();
-        let fp = if fp_after == fp_before {
-            fp_after
-        } else {
-            Vec::new()
-        };
+        let fp = (fp_after == fp_before).then_some(fp_after);
         let mut state = self.state.lock().unwrap();
         state.plugins.set(catalog.plugins);
         state.plugin_errors.set(catalog.errors);

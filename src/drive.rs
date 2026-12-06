@@ -346,9 +346,13 @@ pub fn connect_drive(
         let mut sent_cancel = false;
         let mut readers_open = true;
 
-        let kill_and_reap = |child: &mut std::process::Child| {
-            kill_process_group(child);
-            let _ = child.wait();
+        let kill_and_reap = |mut child: std::process::Child| {
+            kill_process_group(&mut child);
+            let _ = thread::Builder::new()
+                .name("colab-drive-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
         };
 
         let exit_status = loop {
@@ -373,7 +377,7 @@ pub fn connect_drive(
                         let _ = writeln!(s, "cancel");
                         let _ = s.flush();
                     }
-                    kill_and_reap(&mut child);
+                    kill_and_reap(child);
                     return Err(Error::new(
                         ErrorKind::DriveNotConnected,
                         "timed out waiting for Google Drive consent confirmation",
@@ -381,7 +385,7 @@ pub fn connect_drive(
                 }
             }
             if started.elapsed() >= ATTEMPT_LIMIT {
-                kill_and_reap(&mut child);
+                kill_and_reap(child);
                 return Err(Error::new(
                     ErrorKind::DriveNotConnected,
                     "colab drivemount timed out",
@@ -411,7 +415,7 @@ pub fn connect_drive(
                                 continue;
                             }
                             if trimmed.starts_with(CANCELLED) {
-                                kill_and_reap(&mut child);
+                                kill_and_reap(child);
                                 return Err(Error::new(
                                     ErrorKind::Cancelled,
                                     "Google Drive connection cancelled",
@@ -447,7 +451,7 @@ pub fn connect_drive(
                     break st;
                 }
                 if cancel.is_cancelled() {
-                    kill_and_reap(&mut child);
+                    kill_and_reap(child);
                     return Err(Error::new(
                         ErrorKind::Cancelled,
                         "Google Drive connection cancelled",

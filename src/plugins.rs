@@ -560,7 +560,9 @@ impl PluginStore {
                 "worker.py".to_owned(),
                 "worker.sh".to_owned(),
             ];
-            if let Ok(src) = fs::read_to_string(dir.join("plugin.toml")) {
+            if let Ok(src) =
+                read_private_bounded_string(&dir.join("plugin.toml"), MAX_MANIFEST_BYTES)
+            {
                 if let Ok(val) = toml::from_str::<toml::Value>(&src) {
                     if let Some(script) = val
                         .get("run")
