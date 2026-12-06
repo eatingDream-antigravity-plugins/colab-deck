@@ -8,15 +8,17 @@
 //! (including in-process Google Drive consent prompting for `deploy`).
 
 use crate::code_exec::CodeLanguage;
+use crate::drive::CONSENT_WAIT;
 use crate::error::{Error, ErrorKind, Result};
 use crate::mcp::coordinator::{ColabCoordinator, ProvisionRequest};
 use crate::settings::Accelerator;
+use crate::util::shell_quote;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -249,17 +251,20 @@ pub fn needs_active_coordinator(args: &[String]) -> bool {
 
 /// Execute a `colab-mcp ctl` subcommand against an initialized coordinator and return JSON output.
 pub fn run_ctl_with_coordinator(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
-    let stdin = io::stdin();
-    let mut input = stdin.lock();
     let mut stderr = io::stderr();
-    run_ctl_with_io(args, coord, &mut input, &mut stderr)
+    run_ctl_with_io(
+        args,
+        coord,
+        Box::new(BufReader::new(io::stdin())),
+        &mut stderr,
+    )
 }
 
 /// Execute a `colab-mcp ctl` subcommand with injected stdin/prompt writers (for testing Drive consent).
 pub fn run_ctl_with_io(
     args: &[String],
     coord: &Arc<ColabCoordinator>,
-    input: &mut dyn BufRead,
+    input: Box<dyn BufRead + Send>,
     prompt_out: &mut dyn Write,
 ) -> Result<Value> {
     let Some((sub, tail)) = args.split_first() else {
@@ -450,6 +455,63 @@ fn cmd_start(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
     }
 }
 
+fn home_default_data_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/share/colab-mcp"))
+}
+
+fn env_default_data_dir() -> Option<PathBuf> {
+    if let Ok(d) = std::env::var("COLAB_MCP_DATA_DIR") {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    home_default_data_dir()
+}
+
+fn effective_custom_data_dir(coord: &ColabCoordinator) -> Option<&Path> {
+    let dir = coord.data_dir();
+    let matches_home = home_default_data_dir().as_deref() == Some(dir);
+    let matches_env = env_default_data_dir().as_deref() == Some(dir);
+    (!(matches_home && matches_env)).then_some(dir)
+}
+
+fn format_stop_confirm_cmd(
+    data_dir: Option<&Path>,
+    backend_flag: Option<&str>,
+    target: &str,
+    orphan: bool,
+    account: Option<&str>,
+    endpoint: Option<&str>,
+) -> String {
+    let mut confirm_cmd = String::from("colab-mcp ctl");
+    if let Some(dir) = data_dir {
+        confirm_cmd.push_str(" --data-dir ");
+        confirm_cmd.push_str(&shell_quote(&dir.to_string_lossy()));
+    }
+    if let Some(flag) = backend_flag {
+        confirm_cmd.push(' ');
+        confirm_cmd.push_str(flag);
+    }
+    confirm_cmd.push_str(" stop ");
+    confirm_cmd.push_str(&shell_quote(target));
+    if orphan {
+        confirm_cmd.push_str(" --orphan");
+    }
+    if let Some(acc) = account {
+        confirm_cmd.push_str(" --account ");
+        confirm_cmd.push_str(&shell_quote(acc));
+    }
+    if let Some(ep) = endpoint {
+        confirm_cmd.push_str(" --endpoint ");
+        confirm_cmd.push_str(&shell_quote(ep));
+    }
+    confirm_cmd.push_str(" --yes");
+    confirm_cmd
+}
+
 fn cmd_stop(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
     let mut target: Option<String> = None;
     let mut account_id: Option<String> = None;
@@ -525,17 +587,20 @@ fn cmd_stop(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
             .map(str::to_owned)
             .or_else(|| endpoint.clone())
             .or_else(|| orphan.then(|| target.clone()));
-        let mut confirm_cmd = format!("colab-mcp ctl stop {target}");
-        if orphan {
-            confirm_cmd.push_str(" --orphan");
-        }
-        if let Some(acc) = resolved_account.as_deref() {
-            confirm_cmd.push_str(&format!(" --account {acc}"));
-        }
-        if let Some(ep) = resolved_ep.as_deref() {
-            confirm_cmd.push_str(&format!(" --endpoint {ep}"));
-        }
-        confirm_cmd.push_str(" --yes");
+        let backend_flag =
+            match coord.cached_snapshot().public_json(Instant::now())["backend_mode"].as_str() {
+                Some("mock") => Some("--mock"),
+                Some("real") => Some("--real"),
+                _ => None,
+            };
+        let confirm_cmd = format_stop_confirm_cmd(
+            effective_custom_data_dir(coord),
+            backend_flag,
+            &target,
+            orphan,
+            resolved_account.as_deref(),
+            resolved_ep.as_deref(),
+        );
         if let Some(obj) = preview.as_object_mut() {
             obj.insert("target".into(), Value::String(target));
             obj.insert("orphan".into(), Value::Bool(orphan));
@@ -681,30 +746,190 @@ fn cmd_exec(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
     }
 }
 
-fn wait_for_run_cancel(coord: &Arc<ColabCoordinator>, run_id: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        let snap = coord.cached_snapshot().public_json(Instant::now());
-        if let Some(current) = snap["plugin_runs"]
-            .as_array()
-            .and_then(|runs| runs.iter().find(|r| r["run_id"] == run_id))
-        {
-            let st = current["state"].as_str().unwrap_or("");
-            if matches!(st, "cancelled" | "stopped" | "failed" | "cancel_failed") {
-                return;
-            }
-        } else {
-            return;
-        }
-        thread::sleep(Duration::from_millis(25));
+const RUN_CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+const DEPLOY_WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CancelRunStatus {
+    state: String,
+    message: Option<String>,
+}
+
+fn is_cancel_terminal_state(state: &str) -> bool {
+    matches!(
+        state,
+        "cancelled" | "stopped" | "completed" | "succeeded" | "failed" | "cancel_failed"
+    )
+}
+
+fn lookup_plugin_run_state(
+    coord: &Arc<ColabCoordinator>,
+    run_id: &str,
+) -> Option<(String, Option<String>)> {
+    let snap = coord.cached_snapshot().public_json(Instant::now());
+    snap["plugin_runs"]
+        .as_array()
+        .and_then(|runs| runs.iter().find(|r| r["run_id"] == run_id))
+        .map(|current| {
+            let state = current["state"].as_str().unwrap_or("").to_owned();
+            let message = current["message"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            (state, message)
+        })
+}
+
+fn format_wait_duration(d: Duration) -> String {
+    if d >= Duration::from_secs(1) {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
     }
+}
+
+fn wait_for_run_cancel_with<F>(
+    run_id: &str,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut poll_state: F,
+) -> Result<CancelRunStatus>
+where
+    F: FnMut() -> Option<(String, Option<String>)>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut last_state = String::from("unknown");
+    loop {
+        match poll_state() {
+            Some((state, message)) => {
+                if is_cancel_terminal_state(&state) {
+                    return Ok(CancelRunStatus { state, message });
+                }
+                if !state.is_empty() {
+                    last_state = state;
+                }
+            }
+            None => {
+                return Ok(CancelRunStatus {
+                    state: "cancelled".to_owned(),
+                    message: None,
+                });
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(Error::new(
+                ErrorKind::ExecTimeout,
+                format!(
+                    "cancellation of deployment run {run_id} did not reach a terminal state within {} (last state: {last_state}); stop is incomplete and the remote runtime may still be running",
+                    format_wait_duration(timeout)
+                ),
+            ));
+        }
+        let sleep_for = poll_interval.min(deadline.saturating_duration_since(now));
+        if !sleep_for.is_zero() {
+            thread::sleep(sleep_for);
+        }
+    }
+}
+
+fn wait_for_run_cancel(coord: &Arc<ColabCoordinator>, run_id: &str) -> Result<CancelRunStatus> {
+    wait_for_run_cancel_with(
+        run_id,
+        RUN_CANCEL_WAIT_TIMEOUT,
+        Duration::from_millis(25),
+        || lookup_plugin_run_state(coord, run_id),
+    )
+}
+
+fn map_cancel_outcome(run_id: &str, status: CancelRunStatus, base_error: Error) -> Error {
+    if status.state == "cancel_failed" {
+        let detail = status
+            .message
+            .as_deref()
+            .map(|m| format!(": {m}"))
+            .unwrap_or_default();
+        return Error::new(
+            ErrorKind::Other,
+            format!(
+                "deployment cleanup failed for run {run_id} (state=cancel_failed{detail}); the remote runtime may still be running (trigger: {})",
+                base_error.message
+            ),
+        );
+    }
+    base_error
+}
+
+fn cancel_run_and_finalize(
+    coord: &Arc<ColabCoordinator>,
+    run_id: &str,
+    base_error: Error,
+) -> Error {
+    let _ = coord.cancel_run(run_id);
+    match wait_for_run_cancel(coord, run_id) {
+        Ok(status) => map_cancel_outcome(run_id, status, base_error),
+        Err(incomplete_err) => incomplete_err,
+    }
+}
+
+enum LineEvent {
+    Line(String),
+    Eof,
+    Error(io::Error),
+}
+
+fn spawn_line_reader(mut input: Box<dyn BufRead + Send>) -> mpsc::Receiver<LineEvent> {
+    let (tx, rx) = mpsc::channel();
+    let tx_err = tx.clone();
+    if let Err(err) = thread::Builder::new()
+        .name("colab-ctl-stdin".into())
+        .spawn(move || loop {
+            let mut line = String::new();
+            match input.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = tx.send(LineEvent::Eof);
+                    break;
+                }
+                Ok(_) => {
+                    if tx.send(LineEvent::Line(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(LineEvent::Error(err));
+                    break;
+                }
+            }
+        })
+    {
+        let _ = tx_err.send(LineEvent::Error(err));
+    }
+    rx
 }
 
 fn cmd_deploy(
     args: &[String],
     coord: &Arc<ColabCoordinator>,
-    input: &mut dyn BufRead,
+    input: Box<dyn BufRead + Send>,
     prompt_out: &mut dyn Write,
+) -> Result<Value> {
+    cmd_deploy_with_timeouts(
+        args,
+        coord,
+        input,
+        prompt_out,
+        DEPLOY_WAIT_TIMEOUT,
+        CONSENT_WAIT,
+    )
+}
+
+fn cmd_deploy_with_timeouts(
+    args: &[String],
+    coord: &Arc<ColabCoordinator>,
+    input: Box<dyn BufRead + Send>,
+    prompt_out: &mut dyn Write,
+    deploy_timeout: Duration,
+    consent_timeout: Duration,
 ) -> Result<Value> {
     let mut plugin_id: Option<String> = None;
     let mut session: Option<String> = None;
@@ -797,79 +1022,33 @@ fn cmd_deploy(
         inputs,
         stop_on_failure,
     )?;
+    let mut input_opt = Some(input);
+    let mut line_reader: Option<mpsc::Receiver<LineEvent>> = None;
     let mut last_confirmed_consent_url: Option<String> = None;
-    let deadline = Instant::now() + Duration::from_secs(3600);
+    let deploy_deadline = Instant::now() + deploy_timeout;
     loop {
         let snap = coord.cached_snapshot().public_json(Instant::now());
         if let Some(current) = snap["plugin_runs"]
             .as_array()
             .and_then(|runs| runs.iter().find(|r| r["run_id"] == run.run_id))
         {
-            if let Some(url) = current["drive_consent_url"].as_str() {
-                if last_confirmed_consent_url.as_deref() != Some(url) {
-                    let _ = writeln!(
-                        prompt_out,
-                        "Google Drive consent required for session {}.\nWarning: Everything running in this Colab runtime will be able to read and modify your Google Drive while mounted.\nOpen this URL in your browser and approve access:\n  {url}\nType 'yes' after completing consent (or 'no' to cancel; stdin also supported via --confirm-drive-stdin):",
-                        run.session
-                    );
-                    let _ = prompt_out.flush();
-                    loop {
-                        let mut line = String::new();
-                        match input.read_line(&mut line) {
-                            Ok(0) => {
-                                let _ = coord.cancel_run(&run.run_id);
-                                wait_for_run_cancel(coord, &run.run_id);
-                                return Err(Error::new(
-                                    ErrorKind::Cancelled,
-                                    "Google Drive consent prompt reached EOF; deployment cancelled",
-                                ));
-                            }
-                            Ok(_) => {
-                                let answer = line.trim().to_ascii_lowercase();
-                                if matches!(answer.as_str(), "yes" | "y") {
-                                    if let Err(err) =
-                                        coord.confirm_drive_access_in(&confirm_ctx, &run.session)
-                                    {
-                                        let _ = coord.cancel_run(&run.run_id);
-                                        wait_for_run_cancel(coord, &run.run_id);
-                                        return Err(err);
-                                    }
-                                    last_confirmed_consent_url = Some(url.to_owned());
-                                    break;
-                                }
-                                if matches!(answer.as_str(), "no" | "n" | "cancel") {
-                                    let _ = coord.cancel_run(&run.run_id);
-                                    wait_for_run_cancel(coord, &run.run_id);
-                                    return Err(Error::new(
-                                        ErrorKind::Cancelled,
-                                        "Google Drive consent declined; deployment cancelled",
-                                    ));
-                                }
-                                let _ = writeln!(
-                                    prompt_out,
-                                    "Please enter 'yes' to confirm Google Drive consent or 'no' to cancel:"
-                                );
-                                let _ = prompt_out.flush();
-                            }
-                            Err(err) => {
-                                let _ = coord.cancel_run(&run.run_id);
-                                wait_for_run_cancel(coord, &run.run_id);
-                                return Err(Error::new(
-                                    ErrorKind::Io,
-                                    format!(
-                                        "failed reading Google Drive consent confirmation: {err}"
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-            } else {
-                last_confirmed_consent_url = None;
-            }
             let st = current["state"].as_str().unwrap_or("");
-            if matches!(st, "ready" | "succeeded") {
+            if matches!(st, "ready" | "succeeded" | "completed") {
                 return Ok(json!({ "run": current }));
+            }
+            if st == "cancel_failed" {
+                let detail = current["message"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|m| format!(": {m}"))
+                    .unwrap_or_default();
+                return Err(Error::new(
+                    ErrorKind::Other,
+                    format!(
+                        "deployment cleanup failed for run {} (state=cancel_failed{detail}); the remote runtime may still be running",
+                        run.run_id
+                    ),
+                ));
             }
             if matches!(st, "failed" | "stopped" | "cancelled") {
                 return Err(Error::new(
@@ -879,13 +1058,127 @@ fn cmd_deploy(
                         .unwrap_or("plugin deployment did not succeed"),
                 ));
             }
+            if st == "running" {
+                if let Some(url) = current["drive_consent_url"].as_str() {
+                    if last_confirmed_consent_url.as_deref() != Some(url) {
+                        let _ = writeln!(
+                            prompt_out,
+                            "Google Drive consent required for session {}.\nWarning: Everything running in this Colab runtime will be able to read and modify your Google Drive while mounted.\nOpen this URL in your browser and approve access:\n  {url}\nType 'yes' after completing consent (or 'no' to cancel; stdin also supported via --confirm-drive-stdin):",
+                            run.session
+                        );
+                        let _ = prompt_out.flush();
+                        let rx = line_reader.get_or_insert_with(|| {
+                            spawn_line_reader(
+                                input_opt
+                                    .take()
+                                    .expect("stdin reader initialized at most once"),
+                            )
+                        });
+                        let consent_deadline =
+                            (Instant::now() + consent_timeout).min(deploy_deadline);
+                        loop {
+                            let latest_snap = coord.cached_snapshot().public_json(Instant::now());
+                            match latest_snap["plugin_runs"]
+                                .as_array()
+                                .and_then(|runs| runs.iter().find(|r| r["run_id"] == run.run_id))
+                            {
+                                Some(latest) => {
+                                    let latest_state = latest["state"].as_str().unwrap_or("");
+                                    if latest_state != "running"
+                                        || latest["drive_consent_url"].as_str() != Some(url)
+                                    {
+                                        break;
+                                    }
+                                }
+                                None => break,
+                            }
+                            let now = Instant::now();
+                            if now >= consent_deadline {
+                                let msg = if consent_deadline >= deploy_deadline {
+                                    "timed out waiting for plugin deployment"
+                                } else {
+                                    "timed out waiting for Google Drive consent confirmation"
+                                };
+                                return Err(cancel_run_and_finalize(
+                                    coord,
+                                    &run.run_id,
+                                    Error::new(ErrorKind::ExecTimeout, msg),
+                                ));
+                            }
+                            let wait = Duration::from_millis(100)
+                                .min(consent_deadline.saturating_duration_since(now));
+                            match rx.recv_timeout(wait) {
+                                Ok(LineEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    return Err(cancel_run_and_finalize(
+                                        coord,
+                                        &run.run_id,
+                                        Error::new(
+                                            ErrorKind::Cancelled,
+                                            "Google Drive consent prompt reached EOF; deployment cancelled",
+                                        ),
+                                    ));
+                                }
+                                Ok(LineEvent::Line(line)) => {
+                                    let answer = line.trim().to_ascii_lowercase();
+                                    if matches!(answer.as_str(), "yes" | "y") {
+                                        if let Err(err) = coord
+                                            .confirm_drive_access_in(&confirm_ctx, &run.session)
+                                        {
+                                            return Err(cancel_run_and_finalize(
+                                                coord,
+                                                &run.run_id,
+                                                err,
+                                            ));
+                                        }
+                                        last_confirmed_consent_url = Some(url.to_owned());
+                                        break;
+                                    }
+                                    if matches!(answer.as_str(), "no" | "n" | "cancel") {
+                                        return Err(cancel_run_and_finalize(
+                                            coord,
+                                            &run.run_id,
+                                            Error::new(
+                                                ErrorKind::Cancelled,
+                                                "Google Drive consent declined; deployment cancelled",
+                                            ),
+                                        ));
+                                    }
+                                    let _ = writeln!(
+                                        prompt_out,
+                                        "Please enter 'yes' to confirm Google Drive consent or 'no' to cancel:"
+                                    );
+                                    let _ = prompt_out.flush();
+                                }
+                                Ok(LineEvent::Error(err)) => {
+                                    return Err(cancel_run_and_finalize(
+                                        coord,
+                                        &run.run_id,
+                                        Error::new(
+                                            ErrorKind::Io,
+                                            format!(
+                                                "failed reading Google Drive consent confirmation: {err}"
+                                            ),
+                                        ),
+                                    ));
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                        }
+                        continue;
+                    }
+                } else {
+                    last_confirmed_consent_url = None;
+                }
+            }
         }
-        if Instant::now() >= deadline {
-            let _ = coord.cancel_run(&run.run_id);
-            wait_for_run_cancel(coord, &run.run_id);
-            return Err(Error::new(
-                ErrorKind::ExecTimeout,
-                "timed out waiting for plugin deployment",
+        if Instant::now() >= deploy_deadline {
+            return Err(cancel_run_and_finalize(
+                coord,
+                &run.run_id,
+                Error::new(
+                    ErrorKind::ExecTimeout,
+                    "timed out waiting for plugin deployment",
+                ),
             ));
         }
         thread::sleep(Duration::from_millis(100));
@@ -992,7 +1285,8 @@ mod tests {
     };
     use crate::settings::{GuardPolicy, SettingsPatch};
     use crate::util::PrivateDir;
-    use std::io::Cursor;
+    use std::io::{Cursor, Read};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn str_args(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| (*s).to_owned()).collect()
@@ -1325,12 +1619,11 @@ script = "worker.py"
         coord.refresh(true).unwrap();
 
         // 1. In-process confirmation via stdin "yes\n" reaches ready
-        let mut input_yes = Cursor::new(b"yes\n".to_vec());
         let mut prompt_buf = Vec::new();
         let res = run_ctl_with_io(
             &str_args(&["deploy", "drive-demo", "--session", "c-g4-train", "--yes"]),
             &coord,
-            &mut input_yes,
+            Box::new(Cursor::new(b"yes\n".to_vec())),
             &mut prompt_buf,
         )
         .unwrap();
@@ -1342,15 +1635,15 @@ script = "worker.py"
         // Cancel the ready run so we can deploy again cleanly on the same session
         let run_id = res["run"]["run_id"].as_str().unwrap();
         assert!(coord.cancel_run(run_id));
-        wait_for_run_cancel(&coord, run_id);
+        let cancel_status = wait_for_run_cancel(&coord, run_id).unwrap();
+        assert_eq!(cancel_status.state, "cancelled");
 
         // 2. EOF on stdin fails loudly and cancels the deployment cleanly
-        let mut input_eof = Cursor::new(Vec::<u8>::new());
         let mut prompt_eof = Vec::new();
         let err_eof = run_ctl_with_io(
             &str_args(&["deploy", "drive-demo", "--session", "c-g4-train", "--yes"]),
             &coord,
-            &mut input_eof,
+            Box::new(Cursor::new(Vec::<u8>::new())),
             &mut prompt_eof,
         )
         .unwrap_err();
@@ -1363,17 +1656,448 @@ script = "worker.py"
             .all(|r| r["state"] != "running" && r["state"] != "ready"));
 
         // 3. Explicit "no\n" decline also fails loudly and cancels cleanly
-        let mut input_no = Cursor::new(b"no\n".to_vec());
         let mut prompt_no = Vec::new();
         let err_no = run_ctl_with_io(
             &str_args(&["deploy", "drive-demo", "--session", "c-g4-train", "--yes"]),
             &coord,
-            &mut input_no,
+            Box::new(Cursor::new(b"no\n".to_vec())),
             &mut prompt_no,
         )
         .unwrap_err();
         assert_eq!(err_no.kind, ErrorKind::Cancelled);
         assert!(err_no.message.contains("declined"));
+
+        coord.shutdown();
+    }
+
+    #[test]
+    fn ctl_stop_hint_preserves_custom_data_dir_quoting_and_backend_mode() {
+        // Direct POSIX shell quoting checks
+        assert_eq!(shell_quote("c-g4-train"), "c-g4-train");
+        assert_eq!(shell_quote("/tmp/colab-state"), "/tmp/colab-state");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("/tmp/my dir"), "'/tmp/my dir'");
+        assert_eq!(shell_quote("/tmp/it's a dir"), "'/tmp/it'\"'\"'s a dir'");
+        assert_eq!(shell_quote("$(whoami)"), "'$(whoami)'");
+        assert_eq!(shell_quote("[?]"), "'[?]'");
+        assert_eq!(shell_quote("~root"), "'~root'");
+
+        // Helper formatting checks
+        let cmd_default = format_stop_confirm_cmd(
+            None,
+            Some("--real"),
+            "s1",
+            false,
+            Some("adc-default"),
+            Some("ep-1"),
+        );
+        assert_eq!(
+            cmd_default,
+            "colab-mcp ctl --real stop s1 --account adc-default --endpoint ep-1 --yes"
+        );
+        let cmd_quoted = format_stop_confirm_cmd(
+            Some(Path::new("/tmp/my 'quoted' dir")),
+            Some("--mock"),
+            "[?]",
+            true,
+            Some("acct '1'"),
+            Some("ep $(bad)"),
+        );
+        assert_eq!(
+            cmd_quoted,
+            "colab-mcp ctl --data-dir '/tmp/my '\"'\"'quoted'\"'\"' dir' --mock stop '[?]' --orphan --account 'acct '\"'\"'1'\"'\"'' --endpoint 'ep $(bad)' --yes"
+        );
+
+        // End-to-end mock mode preview with custom data_dir containing spaces & single quotes
+        let tmp_root = PrivateDir::new(&std::env::temp_dir(), "ctl-stop-quote").unwrap();
+        let mock_dir = tmp_root.path().join("mock 'quoted' dir");
+        fs::create_dir_all(&mock_dir).unwrap();
+        let mock_coord = ColabCoordinator::with_host_options(
+            mock_dir.clone(),
+            Some(true),
+            Host::denied(),
+            None,
+            false,
+        );
+        let mock_preview =
+            run_ctl_with_coordinator(&str_args(&["stop", "c-g4-train"]), &mock_coord).unwrap();
+        let mock_hint = mock_preview["hint"].as_str().unwrap();
+        let expected_mock_dir = shell_quote(&mock_dir.to_string_lossy());
+        assert!(
+            mock_hint.contains(&format!("--data-dir {expected_mock_dir}")),
+            "mock hint missing quoted --data-dir: {mock_hint}"
+        );
+        assert!(
+            mock_hint.contains(" --mock stop c-g4-train "),
+            "mock hint missing --mock override: {mock_hint}"
+        );
+        assert!(mock_hint.contains("--yes"));
+        mock_coord.shutdown();
+
+        // End-to-end real mode preview (via passive PendingStop in ledger.json) preserves --real and quoted --data-dir
+        let real_dir = tmp_root.path().join("real 'quoted' dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let ledger_store = SessionLedger::new(&real_dir);
+        let mut ledger = LedgerData::default();
+        ledger.sessions.push(TrackedSession {
+            name: "s-pending".into(),
+            account_id: ADC_ACCOUNT_ID.into(),
+            endpoint: Some("m-pending-ep".into()),
+            generation: 1,
+            allocation: None,
+            is_orphan: false,
+            hardware: Some("G4".into()),
+            accelerator: Accelerator::G4,
+            high_mem: false,
+            gpu: None,
+            vram_mib: None,
+            region: None,
+            drive_connected_at: None,
+            policy: GuardPolicy::default(),
+            spend: SpendMeterState::new(100),
+            watchdog: None,
+            stopped: None,
+            pending_stop: Some(PendingStop {
+                reason: StopReason::User,
+                attempts: 0,
+                retry_at_epoch: 1,
+                last_error: None,
+            }),
+            measured_rate_cu_per_hour: None,
+            below_spec: false,
+        });
+        ledger_store.save(&ledger).unwrap();
+        let real_coord = ColabCoordinator::with_host_options(
+            real_dir.clone(),
+            Some(false),
+            Host::denied(),
+            None,
+            false,
+        );
+        let real_preview =
+            run_ctl_with_coordinator(&str_args(&["stop", "s-pending"]), &real_coord).unwrap();
+        let real_hint = real_preview["hint"].as_str().unwrap();
+        let expected_real_dir = shell_quote(&real_dir.to_string_lossy());
+        assert!(
+            real_hint.contains(&format!("--data-dir {expected_real_dir}")),
+            "real hint missing quoted --data-dir: {real_hint}"
+        );
+        assert!(
+            real_hint.contains(" --real stop s-pending "),
+            "real hint missing --real override: {real_hint}"
+        );
+        assert!(real_hint.contains("--account adc-default"));
+        assert!(real_hint.contains("--endpoint m-pending-ep"));
+        assert!(real_hint.contains("--yes"));
+        real_coord.shutdown();
+    }
+
+    #[test]
+    fn wait_for_run_cancel_handles_slow_cleanup_cancel_failed_and_incomplete() {
+        // 1. Slow cleanup: stays in "cancelling" across multiple polls before reaching "cancelled"
+        let mut polls = 0usize;
+        let status = wait_for_run_cancel_with(
+            "run-slow",
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+            || {
+                polls += 1;
+                if polls < 5 {
+                    Some(("cancelling".to_owned(), Some("Stopping…".to_owned())))
+                } else {
+                    Some(("cancelled".to_owned(), Some("Cancelled".to_owned())))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(polls, 5);
+        assert_eq!(status.state, "cancelled");
+        let base_err = Error::new(
+            ErrorKind::Cancelled,
+            "Google Drive consent declined; deployment cancelled",
+        );
+        let mapped_ok = map_cancel_outcome("run-slow", status, base_err.clone());
+        assert_eq!(mapped_ok, base_err);
+
+        // 2. Terminal "completed" and "failed" states return promptly
+        for terminal in ["completed", "failed"] {
+            let st = wait_for_run_cancel_with(
+                "run-term",
+                Duration::from_millis(100),
+                Duration::from_millis(5),
+                || Some((terminal.to_owned(), None)),
+            )
+            .unwrap();
+            assert_eq!(st.state, terminal);
+        }
+
+        // 3. "cancel_failed" surfaces a clear cleanup-failure error instead of generic cancelled
+        let mut cf_polls = 0usize;
+        let cf_status = wait_for_run_cancel_with(
+            "run-cf",
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+            || {
+                cf_polls += 1;
+                if cf_polls < 3 {
+                    Some(("cancelling".to_owned(), None))
+                } else {
+                    Some((
+                        "cancel_failed".to_owned(),
+                        Some("remote stop failed: ssh timeout".to_owned()),
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(cf_status.state, "cancel_failed");
+        let cf_err = map_cancel_outcome("run-cf", cf_status, base_err);
+        assert_ne!(cf_err.kind, ErrorKind::Cancelled);
+        assert!(cf_err.message.contains("run-cf"));
+        assert!(cf_err.message.contains("cancel_failed"));
+        assert!(cf_err.message.contains("remote stop failed: ssh timeout"));
+        assert!(cf_err.message.contains("still be running"));
+
+        // 4. Incomplete stop: never reaches a terminal state before upper bound -> explicit error with run_id
+        let inc_err = wait_for_run_cancel_with(
+            "run-stuck",
+            Duration::from_millis(40),
+            Duration::from_millis(10),
+            || Some(("cancelling".to_owned(), Some("Stopping…".to_owned()))),
+        )
+        .unwrap_err();
+        assert_eq!(inc_err.kind, ErrorKind::ExecTimeout);
+        assert!(inc_err.message.contains("run-stuck"));
+        assert!(inc_err.message.contains("cancelling"));
+        assert!(inc_err.message.contains("incomplete"));
+        assert!(inc_err.message.contains("still be running"));
+    }
+
+    struct BlockingPipeReader {
+        rx: mpsc::Receiver<Vec<u8>>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl BlockingPipeReader {
+        fn pair() -> (mpsc::Sender<Vec<u8>>, Self) {
+            let (tx, rx) = mpsc::channel();
+            (
+                tx,
+                Self {
+                    rx,
+                    buf: Vec::new(),
+                    pos: 0,
+                },
+            )
+        }
+    }
+
+    impl Read for BlockingPipeReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let avail = self.fill_buf()?;
+            let n = avail.len().min(out.len());
+            out[..n].copy_from_slice(&avail[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for BlockingPipeReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            while self.pos >= self.buf.len() {
+                match self.rx.recv() {
+                    Ok(chunk) => {
+                        self.buf = chunk;
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(&[]),
+                }
+            }
+            Ok(&self.buf[self.pos..])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.pos = (self.pos + amt).min(self.buf.len());
+        }
+    }
+
+    struct PromptSignalWriter {
+        buf: Vec<u8>,
+        prompted: Arc<AtomicBool>,
+    }
+
+    impl Write for PromptSignalWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.prompted.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    fn write_drive_demo_plugin(root: &Path) {
+        let plugin_dir = root.join("plugins").join("drive-demo");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join("plugin.toml"),
+            r#"
+api = 1
+id = "drive-demo"
+version = "1.0.0"
+needs = ["drive"]
+
+[name]
+en = "Drive Demo"
+
+[provision]
+accelerator = "G4"
+
+[run]
+script = "worker.py"
+"#,
+        )
+        .unwrap();
+        fs::write(plugin_dir.join("worker.py"), "print('ok')\n").unwrap();
+    }
+
+    #[test]
+    fn ctl_deploy_drive_consent_does_not_hang_on_silent_open_stdin() {
+        let tmp = PrivateDir::new(&std::env::temp_dir(), "ctl-drive-nonblock").unwrap();
+        write_drive_demo_plugin(tmp.path());
+        let coord = ColabCoordinator::with_host(tmp.path().to_owned(), Some(true), Host::denied());
+        coord.refresh(true).unwrap();
+
+        // 1. Open stdin pipe never sends input; external confirmation finishes the run promptly
+        {
+            let (_keep_stdin_open, reader) = BlockingPipeReader::pair();
+            let prompted = Arc::new(AtomicBool::new(false));
+            let mut prompt_out = PromptSignalWriter {
+                buf: Vec::new(),
+                prompted: prompted.clone(),
+            };
+            let coord_bg = coord.clone();
+            let prompted_bg = prompted.clone();
+            let helper = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !prompted_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    prompted_bg.load(Ordering::Acquire),
+                    "expected consent prompt to be written"
+                );
+                thread::sleep(Duration::from_millis(30));
+                let ctx = coord_bg
+                    .pin_action_context(Some("c-g4-train"), None, None, None, false)
+                    .unwrap();
+                coord_bg
+                    .confirm_drive_access_in(&ctx, "c-g4-train")
+                    .unwrap();
+            });
+            let started = Instant::now();
+            let res = cmd_deploy_with_timeouts(
+                &str_args(&["drive-demo", "--session", "c-g4-train", "--yes"]),
+                &coord,
+                Box::new(reader),
+                &mut prompt_out,
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "deploy hung despite external Drive confirmation"
+            );
+            assert_eq!(res["run"]["state"], "ready");
+            helper.join().unwrap();
+            let run_id = res["run"]["run_id"].as_str().unwrap();
+            assert!(coord.cancel_run(run_id));
+            assert_eq!(
+                wait_for_run_cancel(&coord, run_id).unwrap().state,
+                "cancelled"
+            );
+        }
+
+        // 2. Open stdin pipe never sends input; external run cancellation exits promptly
+        {
+            let (_keep_stdin_open, reader) = BlockingPipeReader::pair();
+            let prompted = Arc::new(AtomicBool::new(false));
+            let mut prompt_out = PromptSignalWriter {
+                buf: Vec::new(),
+                prompted: prompted.clone(),
+            };
+            let coord_bg = coord.clone();
+            let prompted_bg = prompted.clone();
+            let helper = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !prompted_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    prompted_bg.load(Ordering::Acquire),
+                    "expected consent prompt to be written"
+                );
+                thread::sleep(Duration::from_millis(30));
+                let snap = coord_bg.cached_snapshot().public_json(Instant::now());
+                let active_id = snap["plugin_runs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["state"] == "running")
+                    .and_then(|r| r["run_id"].as_str())
+                    .unwrap()
+                    .to_owned();
+                assert!(coord_bg.cancel_run(&active_id));
+            });
+            let started = Instant::now();
+            let err = cmd_deploy_with_timeouts(
+                &str_args(&["drive-demo", "--session", "c-g4-train", "--yes"]),
+                &coord,
+                Box::new(reader),
+                &mut prompt_out,
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "deploy hung despite external cancellation"
+            );
+            assert_eq!(err.kind, ErrorKind::Other);
+            helper.join().unwrap();
+        }
+
+        // 3. Open stdin pipe never sends input; consent deadline expires, cancels run, and waits for terminal cleanup
+        {
+            let (_keep_stdin_open, reader) = BlockingPipeReader::pair();
+            let mut prompt_buf = Vec::new();
+            let started = Instant::now();
+            let err = cmd_deploy_with_timeouts(
+                &str_args(&["drive-demo", "--session", "c-g4-train", "--yes"]),
+                &coord,
+                Box::new(reader),
+                &mut prompt_buf,
+                Duration::from_secs(10),
+                Duration::from_millis(250),
+            )
+            .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "deploy hung past consent deadline"
+            );
+            assert_eq!(err.kind, ErrorKind::ExecTimeout);
+            assert!(err.message.contains("Drive consent"));
+            let snap = coord.cached_snapshot().public_json(Instant::now());
+            let runs = snap["plugin_runs"].as_array().unwrap();
+            assert!(runs.iter().all(|r| !matches!(
+                r["state"].as_str().unwrap_or(""),
+                "running" | "cancelling" | "ready"
+            )));
+        }
 
         coord.shutdown();
     }
