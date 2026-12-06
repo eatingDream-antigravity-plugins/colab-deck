@@ -143,6 +143,12 @@ impl ColabCoordinator {
                                 local_url: None,
                             })
                             .collect();
+                        let batch = meta.batch
+                            || state
+                                .plugins
+                                .iter()
+                                .find(|p| p.manifest.id == meta.plugin_id)
+                                .is_some_and(|p| p.manifest.run.batch);
                         Some(ManagedRun {
                             context,
                             info: PluginRunInfo {
@@ -167,6 +173,7 @@ impl ColabCoordinator {
                             worker_active: false,
                             needs_recovery_check: true,
                             had_secrets: meta.had_secrets,
+                            batch,
                         })
                     })
                     .collect::<Vec<_>>()
@@ -641,12 +648,13 @@ impl ColabCoordinator {
             }
             Some(live.endpoint)
         };
+        let batch = plugin.manifest.run.batch;
         let registration = self.deploy_registration.lock().unwrap();
         let pinned = if let Some(endpoint) = target {
             info.endpoint = Some(endpoint.clone());
             self.with_endpoint(&ctx.key, &endpoint, || {
                 let pin = self.pin_named_state(&ctx, &info.session, &endpoint)?;
-                self.register_deploy(&ctx, &info, &endpoint, false, had_secrets)?;
+                self.register_deploy_with_batch(&ctx, &info, &endpoint, false, had_secrets, batch)?;
                 Ok(pin.map(Arc::new))
             })?
         } else {
@@ -660,6 +668,7 @@ impl ColabCoordinator {
             worker_active: true,
             needs_recovery_check: false,
             had_secrets,
+            batch,
         };
         {
             let mut state = self.state.lock().unwrap();
@@ -749,6 +758,7 @@ impl ColabCoordinator {
 
     // Register before launching anything on the endpoint. The lease survives a
     // coordinator crash because the detached VM worker may still be active.
+    #[cfg(test)]
     pub(super) fn register_deploy(
         &self,
         ctx: &AccountContext,
@@ -756,6 +766,18 @@ impl ColabCoordinator {
         endpoint: &str,
         created: bool,
         had_secrets: bool,
+    ) -> Result<()> {
+        self.register_deploy_with_batch(ctx, run, endpoint, created, had_secrets, false)
+    }
+
+    pub(super) fn register_deploy_with_batch(
+        &self,
+        ctx: &AccountContext,
+        run: &PluginRunInfo,
+        endpoint: &str,
+        created: bool,
+        had_secrets: bool,
+        batch: bool,
     ) -> Result<()> {
         let key = &ctx.key;
         if key.mode == BackendMode::Mock
@@ -849,6 +871,7 @@ impl ColabCoordinator {
                             })
                             .collect(),
                         had_secrets,
+                        batch,
                     }),
                 },
             );

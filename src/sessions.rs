@@ -262,6 +262,8 @@ pub(crate) struct DeployRunMetadata {
     pub(crate) endpoints: Vec<PersistedRunEndpoint>,
     #[serde(default = "default_had_secrets")]
     pub(crate) had_secrets: bool,
+    #[serde(default)]
+    pub(crate) batch: bool,
 }
 
 impl LedgerData {
@@ -507,6 +509,7 @@ impl LedgerData {
                     started_at_secs: lease.registered_at_secs,
                     endpoints: Vec::new(),
                     had_secrets: false,
+                    batch: false,
                 });
             }
         }
@@ -939,6 +942,10 @@ mod tests {
         assert!(
             meta.had_secrets,
             "legacy persisted deploy metadata without had_secrets must default to true (CWE-532)"
+        );
+        assert!(
+            !meta.batch,
+            "legacy persisted deploy metadata without batch must default to false"
         );
     }
 }

@@ -3,14 +3,16 @@
 
 Downloads an .ipynb notebook over HTTPS, applies optional JSON parameters
 (replacing matching `# @param` Colab form fields and injecting remaining keys
-papermill-style), executes every code cell in a fresh Jupyter kernel while
-streaming logs and checkpointing `/content/outputs/<name>.executed.ipynb`,
-exports an HTML copy if nbconvert is installed, and serves `/content/outputs`
-strictly on `127.0.0.1` with sandboxed CSP headers.
+papermill-style), executes every code cell in a fresh Jupyter kernel inside an
+isolated per-run directory `/content/outputs/<run-id>/` while streaming logs
+and checkpointing `<name>.executed.ipynb`, exports an HTML copy if nbconvert is
+installed, and serves only that run's directory strictly on `127.0.0.1` with
+sandboxed CSP headers.
 
-Heartbeats are touched while cells run and while files download; `/health`
-probes do NOT touch the heartbeat so the VM idle watchdog still fires once a
-finished job is left idle.
+Heartbeats are coupled strictly to real forward progress (download chunks,
+kernel startup, cell start/completion, rate-limited kernel iopub activity, and
+non-health result downloads); silent stalls and `/health` probes do NOT touch
+the heartbeat so idle-only watchdogs can stop deadlocked or abandoned runs.
 """
 
 import ast
@@ -24,7 +26,6 @@ import os
 import re
 import signal
 import sys
-import threading
 import time
 import tokenize
 import urllib.parse
@@ -32,11 +33,25 @@ import urllib.request
 
 E = os.environ.get
 RUN_DIR = E("PLUGIN_RUN_DIR", "/root/.colab-mcp/runs/manual")
+RUN_ID = E("PLUGIN_RUN_ID", "")
 STATUS_FILE = E("PLUGIN_STATUS_FILE", os.path.join(RUN_DIR, "status.json"))
 HEARTBEAT = E("PLUGIN_HEARTBEAT", "/root/.colab-mcp/heartbeat")
-WORKDIR = "/content"
+HEARTBEAT_MIN_INTERVAL = 15.0
 OUTPUTS = "/content/outputs"
 MAX_NOTEBOOK_BYTES = 100 * 1024 * 1024
+
+
+def run_output_slug(run_id="", run_dir=""):
+    """Derive a confined single-component output directory slug for this run."""
+    for raw in (run_id, os.path.basename((run_dir or "").rstrip("/\\"))):
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "", (raw or "").strip())
+        if slug and slug not in (".", ".."):
+            return slug[:128]
+    return "manual"
+
+
+RUN_SLUG = run_output_slug(RUN_ID, RUN_DIR)
+RUN_OUTPUTS = os.path.join(OUTPUTS, RUN_SLUG)
 
 NOTEBOOK = E("PLUGIN_INPUT_NOTEBOOK", "").strip()
 PARAMETERS = E("PLUGIN_INPUT_PARAMETERS", "").strip()
@@ -45,6 +60,7 @@ HF_TOKEN = E("PLUGIN_INPUT_HF_TOKEN", "")
 SECRETS = [s for s in (HF_TOKEN,) if s]
 _current_stage = ["fetch"]
 _client = [None]
+_last_heartbeat = [None]
 
 
 def redact(text):
@@ -88,25 +104,24 @@ def fail(message):
     sys.exit(1)
 
 
-def touch_heartbeat():
+def touch_heartbeat(now=None, min_interval=0.0):
     if not HEARTBEAT:
-        return
+        return False
+    now = time.monotonic() if now is None else now
+    last = _last_heartbeat[0]
+    if min_interval > 0 and last is not None and now - last < min_interval:
+        return False
     try:
-        os.makedirs(os.path.dirname(HEARTBEAT), exist_ok=True)
+        hb_dir = os.path.dirname(HEARTBEAT)
+        if hb_dir:
+            os.makedirs(hb_dir, exist_ok=True)
         with open(HEARTBEAT, "a"):
             pass
         os.utime(HEARTBEAT, None)
+        _last_heartbeat[0] = now
+        return True
     except OSError:
-        pass
-
-
-def heartbeat_until(event, every=30):
-    def loop():
-        while not event.wait(every):
-            touch_heartbeat()
-
-    touch_heartbeat()
-    threading.Thread(target=loop, daemon=True).start()
+        return False
 
 
 def write_atomic(path, data):
@@ -196,11 +211,22 @@ def download(url):
     req = urllib.request.Request(url, headers={"User-Agent": "colab-mcp-notebook-job"})
     if HF_TOKEN and (urllib.parse.urlsplit(url).hostname or "").lower() == "huggingface.co":
         req.add_unredirected_header("Authorization", "Bearer " + HF_TOKEN)
+    chunks = []
+    total = 0
+    touch_heartbeat()
     with urllib.request.build_opener(Redirects(HF_TOKEN)).open(req, timeout=60) as r:
-        data = r.read(MAX_NOTEBOOK_BYTES + 1)
-    if len(data) > MAX_NOTEBOOK_BYTES:
-        raise ValueError("the notebook is larger than %d MB" % (MAX_NOTEBOOK_BYTES // 2**20))
-    return data
+        while True:
+            chunk = r.read(256 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_NOTEBOOK_BYTES:
+                raise ValueError(
+                    "the notebook is larger than %d MB" % (MAX_NOTEBOOK_BYTES // 2**20)
+                )
+            chunks.append(chunk)
+            touch_heartbeat(min_interval=HEARTBEAT_MIN_INTERVAL)
+    return b"".join(chunks)
 
 
 def parse_notebook(data):
@@ -492,26 +518,31 @@ def run_cells(nb, ipynb_path):
     class Client(NotebookClient):
         def process_message(self, msg, cell, cell_index):
             show(msg)
+            touch_heartbeat(min_interval=HEARTBEAT_MIN_INTERVAL)
             return super().process_message(msg, cell, cell_index)
 
     code = [i for i, c in enumerate(nb.cells) if c.cell_type == "code" and cell_source(c).strip()]
     if not code:
         fail("the notebook has no code cells")
     total = len(code)
+    os.makedirs(RUN_OUTPUTS, exist_ok=True)
     status("running", "run", "starting the kernel", progress=0.0)
+    touch_heartbeat()
     client = Client(
         nb,
         timeout=None,
         startup_timeout=180,
         kernel_name=kernel_for(nb),
-        resources={"metadata": {"path": WORKDIR}},
+        resources={"metadata": {"path": RUN_OUTPUTS}},
     )
     _client[0] = client
     with client.setup_kernel():
+        touch_heartbeat()
         for n, index in enumerate(code, 1):
             first = cell_source(nb.cells[index]).strip().split("\n", 1)[0]
             status("running", "run", "cell %d of %d" % (n, total), progress=(n - 1) / total)
             log_line("--- cell %d of %d: %s" % (n, total, shorten(first, 100)))
+            touch_heartbeat()
             try:
                 client.execute_cell(nb.cells[index], index)
             except CellExecutionError as exc:
@@ -528,6 +559,7 @@ def run_cells(nb, ipynb_path):
                 )
             flush_echo()
             save(nb, ipynb_path)
+            touch_heartbeat()
         client.set_widgets_metadata()
         try:
             info = client.wait_for_reply(client.kc.kernel_info())
@@ -536,6 +568,7 @@ def run_cells(nb, ipynb_path):
             pass
     _client[0] = None
     save(nb, ipynb_path)
+    touch_heartbeat()
     return total
 
 
@@ -590,7 +623,7 @@ def _confined_open(root_dir, target_path):
 
 
 class ResultsHandler(http.server.SimpleHTTPRequestHandler):
-    """Serves /content/outputs on 127.0.0.1 with strict sandbox CSP and symlink confinement."""
+    """Serves only this run's isolated outputs directory on 127.0.0.1 with strict sandbox CSP and symlink confinement."""
 
     def end_headers(self):
         self.send_header(
@@ -678,8 +711,11 @@ class ResultsHandler(http.server.SimpleHTTPRequestHandler):
                 touch_heartbeat()
                 last = time.monotonic()
 
+    def _is_health(self):
+        return urllib.parse.urlsplit(self.path).path == "/health"
+
     def do_GET(self):
-        if self.path == "/health":
+        if self._is_health():
             body = b"ok"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
@@ -691,6 +727,12 @@ class ResultsHandler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_HEAD(self):
+        if self._is_health():
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            return
         touch_heartbeat()
         super().do_HEAD()
 
@@ -701,8 +743,8 @@ class ResultsHandler(http.server.SimpleHTTPRequestHandler):
 def results_server():
     if PORT == 8080 or not 1 <= PORT <= 65535:
         fail("VM port 8080 belongs to Colab; choose another port (1024–65535)")
-    os.makedirs(OUTPUTS, exist_ok=True)
-    handler = functools.partial(ResultsHandler, directory=OUTPUTS)
+    os.makedirs(RUN_OUTPUTS, exist_ok=True)
+    handler = functools.partial(ResultsHandler, directory=RUN_OUTPUTS)
     try:
         return http.server.ThreadingHTTPServer(("127.0.0.1", PORT), handler)
     except OSError:
@@ -729,8 +771,6 @@ def main():
     if HF_TOKEN:
         os.environ["HF_TOKEN"] = HF_TOKEN
 
-    busy = threading.Event()
-    heartbeat_until(busy)
     status("running", "fetch", "downloading %s" % shown_url(url))
     try:
         nb = parse_notebook(download(url))
@@ -739,7 +779,8 @@ def main():
     except OSError as exc:
         fail("could not download the notebook: %s" % exc)
     name = notebook_name(url, nb.metadata)
-    ipynb_path = os.path.join(OUTPUTS, name[:-6] + ".executed.ipynb")
+    os.makedirs(RUN_OUTPUTS, exist_ok=True)
+    ipynb_path = os.path.join(RUN_OUTPUTS, name[:-6] + ".executed.ipynb")
     if params:
         import nbformat
 
@@ -756,7 +797,6 @@ def main():
             log_line("form fields set: %s" % ", ".join(in_form))
         if in_cell:
             log_line("set in parameters cell: %s" % ", ".join(in_cell))
-    os.makedirs(WORKDIR, exist_ok=True)
 
     started = time.monotonic()
     total = run_cells(nb, ipynb_path)
@@ -768,18 +808,18 @@ def main():
         "notebook": name,
         "cells": total,
         "took": took,
+        "outputs_dir": RUN_OUTPUTS,
         "executed_copy": ipynb_path,
     }
     if save_html(nb, html_path):
         outputs["html_copy"] = html_path
-    busy.set()
     if params:
         outputs["parameters"] = ", ".join(params)
     status(
         "ready",
         "results",
         "ran %d %s in %s; results are in %s (runtime keeps billing until stopped)"
-        % (total, "cell" if total == 1 else "cells", took, OUTPUTS),
+        % (total, "cell" if total == 1 else "cells", took, RUN_OUTPUTS),
         progress=1.0,
         outputs=outputs,
     )
