@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.4.5...v0.5.0) (2026-12-06)
+
+
+### Features
+
+* achieve ToS-compliant feature parity with colab-playground and simplify project-level attribution ([#59](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/59)) ([818b63f](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/818b63f34bab7a72abaa3d579544aee52771a8a7))
+
 ## [0.4.5](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.4.4...v0.4.5) (2026-12-06)
 
 
