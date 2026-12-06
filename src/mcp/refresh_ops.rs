@@ -75,6 +75,23 @@ impl ColabCoordinator {
         if force {
             self.active_context()?;
         }
+        let other_keys = {
+            let state = self.state.lock().unwrap();
+            let active = state.active_key();
+            state
+                .accounts(active.mode)
+                .accounts
+                .iter()
+                .filter(|a| a.id != active.id)
+                .map(|a| AccountKey {
+                    mode: active.mode,
+                    id: a.id.clone(),
+                })
+                .collect::<Vec<_>>()
+        };
+        for key in other_keys {
+            self.schedule_locked(self.state.lock().unwrap(), key, false);
+        }
         if let Some(flight) = self.schedule_active(force).filter(|_| force) {
             return flight.wait();
         }
@@ -83,6 +100,9 @@ impl ColabCoordinator {
 
     pub fn guard_tick(self: &Arc<Self>) {
         let mut changed = self.reload_settings_if_changed();
+        if self.reload_plugins_if_changed() {
+            changed = true;
+        }
         let real_guard_enabled = self.state.lock().unwrap().real_guard_enabled;
         if real_guard_enabled && self.reload_real_ledger() {
             changed = true;
@@ -94,7 +114,14 @@ impl ColabCoordinator {
             let state = self.state.lock().unwrap();
             let current = state.active_key();
             let now = now_secs();
-            let mut keys = BTreeMap::from([(current, false)]);
+            let mut keys = BTreeMap::from([(current.clone(), false)]);
+            for account in &state.accounts(current.mode).accounts {
+                keys.entry(AccountKey {
+                    mode: current.mode,
+                    id: account.id.clone(),
+                })
+                .or_default();
+            }
             for mode in [BackendMode::Real, BackendMode::Mock] {
                 if mode == BackendMode::Real && !state.real_guard_enabled {
                     continue;
@@ -132,7 +159,11 @@ impl ColabCoordinator {
         }
     }
 
-    pub(super) fn refresh_account(&self, context: &AccountContext, epoch: u64) -> Result<()> {
+    pub(super) fn refresh_account(
+        self: &Arc<Self>,
+        context: &AccountContext,
+        epoch: u64,
+    ) -> Result<()> {
         let key = &context.key;
         let superseded = || Error::new(ErrorKind::Cancelled, "account refresh was superseded");
         let (need_env, known, cached_generation) = {
@@ -282,6 +313,7 @@ impl ColabCoordinator {
                         min_vram_mib: None,
                         max_attempts: 1,
                         retry_delay_secs: 0,
+                        wait_for_capacity_secs: 0,
                         on_exhausted: OnExhausted::StopAndFail,
                     };
                     let mut row = tracked_session(

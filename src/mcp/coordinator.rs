@@ -7,12 +7,13 @@ pub(super) use super::state::{
     account_mismatch, allocation_stopped, next_version, oauth_in_use, pinned_file,
     require_same_endpoint, session_not_found, session_quota, verify_backend_mode,
     verify_target_account, wait_for, AccountKey, AccountSample, CoordinatorState, Flight,
-    ManagedJob, ManagedRun, PendingTarget, Reservation, StopRequest, Versioned,
+    ManagedCodeRun, ManagedJob, ManagedRun, PendingTarget, Reservation, StopRequest, Versioned,
 };
 pub(crate) use super::state::{AccountContext, StopResult};
 pub use super::state::{ProvisionJobView, ProvisionRequest};
 use crate::accounts::{AccountRegistry, AccountStore, ADC_ACCOUNT_ID};
 use crate::cli::{valid_endpoint, ColabBackend, RealCliBackend};
+use crate::drive::DriveConsents;
 use crate::error::{Error, Result};
 use crate::host::Host;
 use crate::mock::MockBackend;
@@ -44,6 +45,7 @@ pub struct ColabCoordinator {
     pub(super) real_backend: Arc<RealCliBackend>,
     pub(super) mock_backend: Arc<MockBackend>,
     pub(super) tunnels: TunnelManager,
+    pub(super) drive_consents: Arc<DriveConsents>,
     pub(super) force_mock: Option<bool>,
     pub(super) next_seq: AtomicU64,
     pub(super) state: Mutex<CoordinatorState>,
@@ -178,12 +180,16 @@ impl ColabCoordinator {
                 ..AccountSample::default()
             }),
         );
-        let plugins = Versioned::new(plugin_store.list());
+        let catalog = plugin_store.scan();
+        let plugins_fingerprint = plugin_store.fingerprint();
+        let plugins = Versioned::new(catalog.plugins);
+        let plugin_errors = Versioned::new(catalog.errors);
         let (refresh_signal, refresh_requests) = mpsc::sync_channel(1);
         let coord = Arc::new(Self {
             real_backend: Arc::new(RealCliBackend::new(host.clone(), &data_dir)),
             mock_backend: Arc::new(MockBackend::demo()),
             tunnels: TunnelManager::with_host(host.clone()),
+            drive_consents: Arc::new(DriveConsents::default()),
             data_dir,
             history_dir,
             settings_store,
@@ -216,9 +222,12 @@ impl ColabCoordinator {
                 reservations: BTreeMap::new(),
                 jobs: Versioned::default(),
                 runs: Versioned::default(),
+                code_runs: Versioned::default(),
                 hf_token: None,
                 hf_token_ver: next_version(),
                 plugins,
+                plugin_errors,
+                plugins_fingerprint,
             }),
             config_write: Mutex::new(()),
             ledger_write: Mutex::new(()),
@@ -254,6 +263,9 @@ impl ColabCoordinator {
             job.cancel.cancel();
         }
         for run in state.runs.iter() {
+            run.cancel.cancel();
+        }
+        for run in state.code_runs.iter() {
             run.cancel.cancel();
         }
     }
@@ -303,17 +315,49 @@ impl ColabCoordinator {
         expected_mode: Option<BackendMode>,
         stopping: bool,
     ) -> Result<AccountContext> {
+        self.pin_action_context_with_cross(
+            session,
+            endpoint,
+            account_id,
+            expected_mode,
+            stopping,
+            false,
+        )
+    }
+
+    pub(crate) fn pin_action_context_with_cross(
+        &self,
+        session: Option<&str>,
+        endpoint: Option<&str>,
+        account_id: Option<&str>,
+        expected_mode: Option<BackendMode>,
+        stopping: bool,
+        allow_cross_account: bool,
+    ) -> Result<AccountContext> {
         let state = self.state.lock().unwrap();
-        let key = state.active_key();
-        verify_backend_mode(expected_mode, key.mode)?;
-        if key.mode == BackendMode::Real {
+        let active_key = state.active_key();
+        verify_backend_mode(expected_mode, active_key.mode)?;
+        if active_key.mode == BackendMode::Real {
             if let Some(error) = &state.real_accounts_error {
                 return Err(error.clone());
             }
         }
-        if account_id.is_some_and(|account| account != key.id) {
-            return Err(account_mismatch());
-        }
+        let key = match account_id {
+            Some(account) if account != active_key.id => {
+                if allow_cross_account
+                    && stopping
+                    && state.accounts(active_key.mode).get(account).is_some()
+                {
+                    AccountKey {
+                        mode: active_key.mode,
+                        id: account.to_owned(),
+                    }
+                } else {
+                    return Err(account_mismatch());
+                }
+            }
+            _ => active_key,
+        };
         if endpoint.is_some_and(|endpoint| !valid_endpoint(endpoint)) {
             return Err(Error::invalid("endpoint", "invalid endpoint"));
         }
@@ -583,6 +627,9 @@ impl ColabCoordinator {
 
     fn panel_snapshot_with_force(self: &Arc<Self>, force: bool) -> Arc<PanelSnapshot> {
         let mut changed = self.reload_settings_if_changed();
+        if self.reload_plugins_if_changed() {
+            changed = true;
+        }
         let real_guard_enabled = self.state.lock().unwrap().real_guard_enabled;
         if real_guard_enabled && self.reload_real_ledger() {
             changed = true;
@@ -1394,7 +1441,7 @@ mod tests {
         }))
         .unwrap();
         first
-            .register_deploy(&ctx, &run, DEMO_MANAGED_ENDPOINT, true)
+            .register_deploy(&ctx, &run, DEMO_MANAGED_ENDPOINT, true, false)
             .unwrap();
         first.shutdown();
         let second =

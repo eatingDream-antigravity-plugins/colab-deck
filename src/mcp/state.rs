@@ -3,9 +3,10 @@
 use super::coordinator::ColabCoordinator;
 use crate::accounts::AccountRegistry;
 use crate::cli::{ColabBackend, EnvironmentCheck, ServerSession};
+use crate::code_exec::CodeRunInfo;
 use crate::error::{Error, ErrorKind, Result};
 use crate::guard::Decision;
-use crate::plugins::{InstalledPlugin, PluginRunInfo};
+use crate::plugins::{InstalledPlugin, PluginLoadError, PluginRunInfo};
 use crate::sessions::{LedgerData, SessionLease, StopReason, TrackedSession};
 use crate::settings::{present_nullable, Accelerator, AuthMode, BackendMode, Settings};
 use crate::usage::{BalanceHistory, UsageSnapshot};
@@ -93,6 +94,7 @@ pub struct ProvisionRequest {
     #[serde(default, deserialize_with = "present_nullable")]
     pub min_vram_mib: Option<Option<u32>>,
     pub max_attempts: Option<u32>,
+    pub wait_for_capacity_secs: Option<u64>,
     #[serde(default, deserialize_with = "present_nullable")]
     pub max_runtime_secs: Option<Option<u64>>,
     #[serde(default, deserialize_with = "present_nullable")]
@@ -181,6 +183,15 @@ pub(super) struct ManagedRun {
     pub(super) pinned: Option<Arc<PrivateDir>>,
     pub(super) worker_active: bool,
     pub(super) needs_recovery_check: bool,
+    pub(super) had_secrets: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct ManagedCodeRun {
+    pub(super) context: AccountContext,
+    pub(super) info: CodeRunInfo,
+    pub(super) cancel: CancelToken,
+    pub(super) worker_active: bool,
 }
 
 impl ManagedRun {
@@ -254,9 +265,12 @@ pub(super) struct CoordinatorState {
     pub(super) reservations: BTreeMap<AccountKey, BTreeSet<String>>,
     pub(super) jobs: Versioned<Vec<ManagedJob>>,
     pub(super) runs: Versioned<Vec<ManagedRun>>,
+    pub(super) code_runs: Versioned<Vec<ManagedCodeRun>>,
     pub(super) hf_token: Option<String>,
     pub(super) hf_token_ver: u64,
     pub(super) plugins: Versioned<Vec<InstalledPlugin>>,
+    pub(super) plugin_errors: Versioned<Vec<PluginLoadError>>,
+    pub(super) plugins_fingerprint: Vec<(String, i128, u64)>,
 }
 
 impl CoordinatorState {

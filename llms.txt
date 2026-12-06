@@ -12,19 +12,23 @@
 
 - `colab_panel { refresh?: bool }` returns cached state and the panel resource. Use `refresh: true` to schedule a background refresh.
 - `colab_status { force?: bool }` returns billing and runtime state. Use `force: true` to wait for a fresh sample.
-- `colab_session_action` supports `provision`, `cancel_provision`, `stop`, `reap_orphan`, `restart_kernel` and `url`. Pass `session` (or `name`) for named actions, `endpoint` for orphan reap, and `job_id` for provision cancellation. Pass `account_id?` and `endpoint?` as strings or null to check the target. Provision accepts `name?`, `accelerator?`, `high_mem?`, `min_vram_mib?`, `max_attempts?`, `max_runtime_secs?`, `idle_timeout_secs?`, `max_spend_cu?` and `min_balance_cu?`.
+- `colab_session_action` supports `provision`, `cancel_provision`, `stop`, `reap_orphan`, `restart_kernel`, `url`, `exec`, `cancel_exec` and `get_exec`. Pass `session` (or `name`) for named actions, `endpoint` for orphan reap, `job_id` for provision cancellation, and `exec_id` for detached code runs. Pass `account_id?` and `endpoint?` as strings or null to check the target; pass `cross_account: true` on `stop`/`reap_orphan` to release a runtime on another saved account without switching. Pass `preview: true` on `provision`, `stop`, `reap_orphan` or `exec` for a non-mutating preview. Provision accepts `name?`, `accelerator?`, `high_mem?` (`NONE`/`T4`/`A100`), `min_vram_mib?`, `max_attempts?`, `wait_for_capacity_secs?` (0–14400), `max_runtime_secs?`, `idle_timeout_secs?`, `max_spend_cu?` and `min_balance_cu?`.
 - `colab_tunnel_action` supports `open` (`session`, `local_port?` 1024–65535, default 8000, `remote_port?` 1–65535 excluding 8080, default local port, `health_path?` string or null), `close` (`tunnel_id`), `dismiss` (`tunnel_id`) and `list`. `dismiss` removes a stopped or failed tunnel entry and returns `dismissed`.
-- `colab_deploy_action` supports `deploy` (`plugin_id?`, `session?` string or null, `accelerator?`, `inputs?` object, `stop_on_failure?` boolean or null), `cancel` (`run_id`), `search_hf` (`query`) and `inspect_hf` (`repo`, `accelerator?`).
+- `colab_deploy_action` supports `deploy` (`plugin_id?` e.g. `llama-cpp` or `notebook-job`, `session?` string or null, `accelerator?`, `inputs?` object, `stop_on_failure?` boolean or null, `preview?` boolean), `cancel` (`run_id`), `confirm_drive` (`session`), `search_hf` (`query`) and `inspect_hf` (`repo`, `accelerator?`).
 
 Pass `expected_backend_mode` (`real` or `mock`) and `account_id` from the current snapshot on session, deploy and watchdog lifecycle actions. Omit `min_vram_mib` to inherit the default. Pass `min_vram_mib: null` to clear it for one allocation. Omit a guard setting to inherit it. Use `null` or `0` for `max_runtime_secs`, `idle_timeout_secs` and `max_spend_cu` to clear that limit. Use `null` to clear `min_balance_cu`. Verify endpoint release after a stop. `PendingStop` means the guard will retry verification.
 
 ## App-only tools
 
 - `colab_app_poll { since_rev?: integer | null, force?: bool }` returns the full app snapshot or an unchanged revision.
-- `colab_app_watchdog { session, action, hours?: number, endpoint?: string | null, account_id?: string | null }` supports `arm`, `extend` and `cancel`. Hours range from 0.25 to 24.
+- `colab_app_watchdog { session, action, hours?: number, endpoint?: string | null, account_id?: string | null, enforce_due?: bool }` supports `arm`, `extend` and `cancel`. Hours range from 0.25 to 24.
 - `colab_app_accounts` supports `list`, `preview_switch`, `switch` (`account_id`, `confirm: true`), `add` (`account_id`, `label?`, `email?` string or null, `auth_mode?`), `remove` (`account_id`) and `set_hf_token` (`token`).
-- `colab_app_plugins` supports `list`, `search_hf` (`query`), `inspect_hf` (`repo`, `accelerator?`), `install_dir` (`path`), `install_git` (`url`), `remove` (`plugin_id`), `deploy` (`plugin_id?`, `session?` string or null, `accelerator?`, `inputs?` object, `stop_on_failure?` boolean or null) and `cancel_run` (`run_id`).
-- `colab_app_settings` supports `get`, `doctor` and `update` (`patch` object). See the agent guide for patch fields.
+- `colab_app_plugins` supports `list`, `reload`, `search_hf` (`query`), `inspect_hf` (`repo`, `accelerator?`), `install_dir` (`path`), `install_git` (`url`), `remove` (`plugin_id`), `deploy` (`plugin_id?`, `session?` string or null, `accelerator?`, `inputs?` object, `stop_on_failure?` boolean or null, `preview?` boolean), `confirm_drive` (`session`) and `cancel_run` (`run_id`).
+- `colab_app_settings` supports `get`, `doctor` and `update` (`patch` object including `wait_for_capacity_secs`, `disabled_plugins`, `pinned_plugins`). See the agent guide for patch fields.
+
+## CLI controller
+
+`colab-mcp ctl <status|sessions|doctor|plugins|start|stop|exec|deploy|confirm-drive|extend>` provides terminal JSON automation with preview-before-`--yes` safety on all mutating subcommands.
 
 MCP Apps clients advertise `text/html;profile=mcp-app` in the UI extension's `mimeTypes` array. The fixed panel resource contains static HTML. Read current state using tools. Public snapshots omit account emails. Use `colab-mcp serve --mock` for zero-billing tests.
 
@@ -32,4 +36,4 @@ MCP Apps clients advertise `text/html;profile=mcp-app` in the UI extension's `mi
 
 For both deploy tools, omit `session` or use `null` to create a runtime. Use a session name to target an existing runtime. `stop_on_failure` defaults to `false` when omitted or `null`. When `true`, the server stops a runtime created by this deploy if it fails before `ready` and no other active deploy uses the runtime. `PendingStop` signals that release still needs verification.
 
-Snapshots include session uptime and spend, `start_source` (`tracked`, `cli_history` or `first_seen`), and `external_name`. They also include `hardware_rates` for all eight accelerators and `ended_sessions` for the ten most recent ended runtimes on the active account.
+Snapshots include session uptime, spend, `start_source` (`tracked`, `cli_history` or `first_seen`), `external_name`, passive GCP `region`/`country`, and `drive_connected_at_epoch`. They also include `hardware_rates` with per-VRAM `tiers`, `code_runs`, `plugin_errors`, `account_summaries` + `multi_account_totals` across saved accounts, and `ended_sessions` for the ten most recent ended runtimes on the active account.

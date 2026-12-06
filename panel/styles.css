@@ -1,5 +1,5 @@
 button{font:inherit;color:inherit;cursor:pointer;background:0;border:0}button:disabled{opacity:.42;pointer-events:none}
-input,select,.b,.cd,.more-pop{border:1px solid var(--ln)}input,select,.sp{width:100%}input,select{font:inherit;color:var(--t1);padding:0 10px;height:32px}[type=checkbox]{width:15px;height:15px;accent-color:var(--ac)}
+input,select,textarea,.b,.cd,.more-pop{border:1px solid var(--ln)}input,select,textarea,.sp{width:100%}input,select{font:inherit;color:var(--t1);padding:0 10px;height:32px}textarea{font:inherit;font-family:var(--mn);color:var(--t1);background:var(--s2);border-radius:8px;padding:8px 10px;min-height:84px;resize:vertical;font-size:12px;line-height:1.45}[type=checkbox]{width:15px;height:15px;accent-color:var(--ac)}
 svg{fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
 [data-k=ok]{--c:var(--ok)}[data-k=wn]{--c:var(--wn)}[data-k=er],.b.d,.b.d-out{--c:var(--er)}[data-k=in]{--c:var(--in)}[data-k=ac],.em,.b.c{--c:var(--ac)}[data-k=t3]{--c:var(--t3)}
 .em,.bnr,.pl,.b.c{background:color-mix(in srgb,var(--c,var(--t3)) var(--tk),#0000)}

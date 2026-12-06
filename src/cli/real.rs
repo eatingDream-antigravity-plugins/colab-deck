@@ -89,6 +89,12 @@ impl RealCliBackend {
                     error
                 }
             })?;
+        let mut env = credentials.env();
+        if matches!(cmd, CliCommand::New { .. }) {
+            // Let colab-mcp own capacity waiting & cancellation instead of the CLI's
+            // internal silent retry loop (google-colab-cli >= 0.8.0).
+            env.push(("COLAB_CLI_ASSIGN_RETRIES".into(), "0".into()));
+        }
         let result = self
             .run_command(
                 AuthMode::Adc,
@@ -97,7 +103,7 @@ impl RealCliBackend {
                 stdin,
                 timeout_secs,
                 cancel,
-                credentials.env(),
+                env,
             )
             .and_then(|out| {
                 if out.code != Some(0) || !out.stderr.is_empty() {
@@ -196,14 +202,32 @@ impl ColabBackend for RealCliBackend {
                 h.join(".config/gcloud/application_default_credentials.json")
                     .is_file()
             });
+        let colab_version_ok = colab_version
+            .as_deref()
+            .and_then(super::parse_colab_version_ok);
+        let unadopted_cli_sessions = if self.host.permits_external_io() {
+            home.as_ref()
+                .map(|h| h.join(".config/colab-cli/sessions.json"))
+                .and_then(|p| read_private_bounded(&p, MAX_STATE_BYTES).ok())
+                .and_then(|raw| {
+                    serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw).ok()
+                })
+                .map_or(0, |m| m.len())
+        } else {
+            0
+        };
         EnvironmentCheck {
             colab_found: bin.is_some(),
             colab_path: bin.as_deref().map(display_path),
             colab_version,
+            colab_version_ok,
             ssh_key_ready,
             adc_file_present,
             auth_mode,
             backend: "real".into(),
+            unadopted_cli_sessions,
+            install_hint: "uv tool install google-colab-cli".into(),
+            login_hint: "gcloud auth application-default login".into(),
         }
     }
 
@@ -235,7 +259,19 @@ impl ColabBackend for RealCliBackend {
         if out.code != Some(0) || !out.stderr.trim().is_empty() {
             return Err(classify_failure(&out));
         }
-        parse_sessions(&out.stdout)
+        let mut parsed = parse_sessions(&out.stdout)?;
+        // Passively enrich GCP region from the saved runtime proxy URL in sessions.json.
+        for s in &mut parsed {
+            if let Some(name) = s.name.as_deref() {
+                if let Some(url) = read_session(state_file, name)
+                    .or_else(|| read_session(&snapshot_file, name))
+                    .and_then(|row| row.get("url")?.as_str().map(str::to_owned))
+                {
+                    s.region = crate::location::region_of_url(&url);
+                }
+            }
+        }
+        Ok(parsed)
     }
 
     fn usage(
@@ -321,13 +357,21 @@ impl ColabBackend for RealCliBackend {
                 let mut error = classify_failure(&out);
                 // Only the CLI's assignment rejection is proof. A generic HTTP
                 // status can also come from a request made after assignment.
-                if out.stderr.lines().chain(out.stdout.lines()).any(|line| {
-                    line.trim_start()
-                        .starts_with("[colab] Allocation refused (precondition failed).")
-                        || line
-                            .trim_start()
-                            .starts_with("[colab] Backend rejected accelerator ")
-                }) {
+                let is_503 = out.stderr.lines().chain(out.stdout.lines()).any(|line| {
+                    let t = line.trim_start();
+                    t.starts_with("[colab] Backend returned HTTP 503 while allocating ")
+                        || t.contains("503 Server Error")
+                });
+                let is_412_or_400 = out.stderr.lines().chain(out.stdout.lines()).any(|line| {
+                    let t = line.trim_start();
+                    t.starts_with("[colab] Allocation refused (precondition failed).")
+                        || t.starts_with("[colab] Backend rejected accelerator ")
+                });
+                if is_503 {
+                    error = error
+                        .with("allocation_rejected", true)
+                        .with("capacity_unavailable", true);
+                } else if is_412_or_400 {
                     error = error.with("allocation_rejected", true);
                 }
                 Err(error)

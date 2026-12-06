@@ -7,11 +7,11 @@ use super::coordinator::{
 use crate::cli::{valid_endpoint, validate_session_name};
 use crate::error::{Error, ErrorKind, Result};
 use crate::plugins::{
-    cancel_vm_run, validate_plugin_id, vm_run_alive, InstalledPlugin, PluginRunInfo,
-    RunEndpointInfo,
+    cancel_vm_run, validate_plugin_id, vm_run_alive, InstalledPlugin, PluginLoadError,
+    PluginRunInfo, RunEndpointInfo,
 };
 use crate::provision::{OnExhausted, ProvisionSpec};
-use crate::sessions::{DeployRunLease, DeployRunMetadata, LedgerData};
+use crate::sessions::{DeployRunLease, DeployRunMetadata, LedgerData, PersistedRunEndpoint};
 use crate::settings::{Accelerator, BackendMode};
 use crate::tunnel::TunnelSpec;
 use crate::util::{now_millis, now_secs, redact_secrets, CancelToken};
@@ -27,10 +27,48 @@ impl ColabCoordinator {
         self.state.lock().unwrap().plugins.data.clone()
     }
 
-    fn reload_plugins(&self) {
-        let plugins = Arc::new(self.plugin_store.list());
-        self.state.lock().unwrap().plugins.set_arc(plugins);
+    pub fn list_plugin_errors(&self) -> Arc<Vec<PluginLoadError>> {
+        self.state.lock().unwrap().plugin_errors.data.clone()
+    }
+
+    pub fn reload_plugins(&self) -> Arc<Vec<InstalledPlugin>> {
+        let catalog = self.plugin_store.scan();
+        let fp = self.plugin_store.fingerprint();
+        let plugins = Arc::new(catalog.plugins);
+        let errors = Arc::new(catalog.errors);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.plugins.set_arc(plugins.clone());
+            state.plugin_errors.set_arc(errors);
+            state.plugins_fingerprint = fp;
+        }
         self.publish();
+        plugins
+    }
+
+    pub(super) fn reload_plugins_if_changed(&self) -> bool {
+        let fp = self.plugin_store.fingerprint();
+        {
+            let state = self.state.lock().unwrap();
+            if state.plugins_fingerprint == fp {
+                return false;
+            }
+        }
+        let catalog = self.plugin_store.scan();
+        let mut state = self.state.lock().unwrap();
+        state.plugins.set(catalog.plugins);
+        state.plugin_errors.set(catalog.errors);
+        state.plugins_fingerprint = fp;
+        true
+    }
+
+    pub(crate) fn confirm_drive_access_in(
+        &self,
+        ctx: &AccountContext,
+        session: &str,
+    ) -> Result<()> {
+        validate_session_name(session)?;
+        self.drive_consents.confirm(&ctx.key.id, session)
     }
 
     pub fn install_plugin_dir(&self, path: &Path) -> Result<InstalledPlugin> {
@@ -87,6 +125,20 @@ impl ColabCoordinator {
                             id: lease.account_id.clone(),
                         };
                         let context = self.context(&state, key)?;
+                        let endpoints = meta
+                            .endpoints
+                            .iter()
+                            .map(|ep| RunEndpointInfo {
+                                id: ep.id.clone(),
+                                label: ep.label.clone(),
+                                kind: ep.kind.clone(),
+                                remote_port: ep.remote_port,
+                                path: ep.path.clone(),
+                                health: ep.health.clone(),
+                                tunnel_id: None,
+                                local_url: None,
+                            })
+                            .collect();
                         Some(ManagedRun {
                             context,
                             info: PluginRunInfo {
@@ -98,16 +150,19 @@ impl ColabCoordinator {
                                 state: "running".into(),
                                 stage: None,
                                 progress: None,
-                                message: "Recovered — reopen your local ports.".into(),
+                                message: "Reattaching to remote deployment…".into(),
                                 outputs: BTreeMap::new(),
                                 log_tail: Vec::new(),
-                                endpoints: Vec::new(),
+                                endpoints,
                                 started_at_secs: meta.started_at_secs,
+                                drive_step: None,
+                                drive_consent_url: None,
                             },
                             cancel: CancelToken::new(),
                             pinned: None,
                             worker_active: false,
                             needs_recovery_check: true,
+                            had_secrets: meta.had_secrets,
                         })
                     })
                     .collect::<Vec<_>>()
@@ -170,7 +225,7 @@ impl ColabCoordinator {
         }
     }
 
-    pub(super) fn check_recovered_deploys(&self, ctx: &AccountContext, now: u64) {
+    pub(super) fn check_recovered_deploys(self: &Arc<Self>, ctx: &AccountContext, now: u64) {
         let runs = {
             let state = self.state.lock().unwrap();
             let Some(sample) = state.samples.get(&ctx.key) else {
@@ -182,6 +237,7 @@ impl ColabCoordinator {
                 .filter(|run| {
                     run.context.key == ctx.key
                         && run.needs_recovery_check
+                        && !run.worker_active
                         && run.info.state == "running"
                         && run.info.endpoint.as_ref().is_some_and(|ep| {
                             sample.live.iter().any(|row| &row.endpoint == ep)
@@ -198,17 +254,17 @@ impl ColabCoordinator {
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        for run in runs {
-            let Some(endpoint) = &run.info.endpoint else {
+        for mut run in runs {
+            let Some(endpoint) = run.info.endpoint.clone() else {
                 continue;
             };
-            let info = &run.info;
-            let result = self.with_endpoint(&ctx.key, endpoint, || {
+            let run_id = run.info.run_id.clone();
+            let result = self.with_endpoint(&ctx.key, &endpoint, || {
                 if run.cancel.is_cancelled() {
-                    return Ok(());
+                    return Ok(false);
                 }
-                self.require_deploy_lease(ctx.key.mode, endpoint, &info.run_id)?;
-                let pin = self.pin_named_state(ctx, &info.session, endpoint)?;
+                self.require_deploy_lease(ctx.key.mode, &endpoint, &run_id)?;
+                let pin = self.pin_named_state(ctx, &run.info.session, &endpoint)?;
                 let file = pinned_file(ctx, pin.as_ref());
                 let backend = ctx.backend.as_ref();
                 if vm_run_alive(
@@ -216,25 +272,29 @@ impl ColabCoordinator {
                     &ctx.key.id,
                     ctx.auth,
                     &file,
-                    &info.session,
-                    &info.run_id,
+                    &run.info.session,
+                    &run_id,
                     &self.shutdown,
                 )? {
-                    self.update_run(&info.run_id, |entry| entry.needs_recovery_check = false);
-                    return Ok(());
+                    let pin_arc = pin.map(Arc::new);
+                    run.pinned = pin_arc.clone();
+                    self.update_run(&run_id, |entry| {
+                        entry.needs_recovery_check = false;
+                        entry.worker_active = true;
+                        entry.pinned = pin_arc;
+                    });
+                    return Ok(true);
                 }
-                // The launcher may have exited while a marked subprocess is
-                // still alive. Confirm group cleanup before releasing its ports.
                 cancel_vm_run(
                     backend,
                     &ctx.key.id,
                     ctx.auth,
                     &file,
-                    &info.session,
-                    &info.run_id,
+                    &run.info.session,
+                    &run_id,
                 )?;
-                self.release_deploy_lease(ctx.key.mode, endpoint, &info.run_id)?;
-                self.update_run(&info.run_id, |entry| {
+                self.release_deploy_lease(ctx.key.mode, &endpoint, &run_id)?;
+                self.update_run(&run_id, |entry| {
                     if entry.info.state == "running" {
                         entry.info.state = "failed".into();
                         entry.info.message =
@@ -242,10 +302,27 @@ impl ColabCoordinator {
                     }
                     entry.needs_recovery_check = false;
                 });
-                Ok(())
+                Ok(false)
             });
-            if let Err(error) = result {
-                self.record_sample_error(ctx, &error);
+            match result {
+                Ok(true) => {
+                    let coord = self.clone();
+                    let spawn_res = thread::Builder::new()
+                        .name(format!("colab-recover-{run_id}"))
+                        .spawn(move || {
+                            coord.follow_recovered_deploy(&mut run);
+                        });
+                    if spawn_res.is_err() {
+                        self.update_run(&run_id, |entry| {
+                            entry.worker_active = false;
+                            entry.info.message = "Recovered — reopen your local ports.".into();
+                        });
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.record_sample_error(ctx, &error);
+                }
             }
         }
     }
@@ -284,6 +361,110 @@ impl ColabCoordinator {
             BackendMode::Mock => has_lease(&self.state.lock().unwrap().mock_ledger),
         };
         active.then_some(()).ok_or_else(allocation_stopped)
+    }
+
+    pub(crate) fn preview_deploy_in(
+        &self,
+        ctx: &AccountContext,
+        plugin_id: &str,
+        session: Option<String>,
+        accelerator: Option<Accelerator>,
+        inputs: BTreeMap<String, Value>,
+        stop_on_failure: bool,
+    ) -> Result<Value> {
+        validate_plugin_id(plugin_id)?;
+        let plugin = self
+            .list_plugins()
+            .iter()
+            .find(|p| p.manifest.id == plugin_id)
+            .cloned()
+            .ok_or_else(|| Error::invalid("plugin_id", "plugin is not installed"))?;
+        let (settings, token, ledger) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.settings_for(ctx.key.mode).clone(),
+                state.hf_token.clone(),
+                state.ledger(ctx.key.mode).clone(),
+            )
+        };
+        if settings.disabled_plugins.iter().any(|id| id == plugin_id) {
+            return Err(Error::invalid(
+                "plugin_id",
+                format!("plugin '{plugin_id}' is disabled in settings"),
+            ));
+        }
+        let (_env, secrets) = plugin.manifest.resolve_inputs(&inputs, token.as_deref())?;
+        let endpoints = plugin
+            .manifest
+            .endpoints
+            .iter()
+            .map(|ep| {
+                let port = plugin
+                    .manifest
+                    .resolve_endpoint_port(ep, &inputs)
+                    .ok_or_else(|| {
+                        Error::invalid("port", "plugin endpoint requires a valid non-reserved port")
+                    })?;
+                Ok(serde_json::json!({
+                    "id": ep.id,
+                    "label": ep.label.get(&settings.locale),
+                    "kind": ep.kind,
+                    "remote_port": port,
+                    "path": ep.path,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let accelerator = accelerator
+            .or(plugin.manifest.provision.accelerator)
+            .unwrap_or(Accelerator::G4);
+        let needs_gpu = plugin.bundled && plugin_id == "llama-cpp";
+        if needs_gpu && !accelerator.is_gpu() {
+            return Err(Error::invalid(
+                "accelerator",
+                "llama-cpp requires a GPU accelerator",
+            ));
+        }
+        let created = session.is_none();
+        let name = session.unwrap_or_else(|| self.session_name(ctx, accelerator));
+        validate_session_name(&name)?;
+        let min_vram_mib = (plugin.manifest.provision.min_vram_mib > 0)
+            .then_some(plugin.manifest.provision.min_vram_mib);
+        let high_mem = plugin.manifest.provision.high_mem && accelerator.supports_high_mem();
+        let rates = crate::usage::expected_rates_for(accelerator, high_mem, min_vram_mib, &ledger);
+        let needs_drive = plugin.manifest.needs_drive();
+        let redacted_inputs: BTreeMap<String, Value> = inputs
+            .into_iter()
+            .map(|(k, v)| {
+                let is_secret = plugin
+                    .manifest
+                    .inputs
+                    .iter()
+                    .any(|f| f.id == k && matches!(f.kind, crate::plugins::InputKind::Secret));
+                if is_secret {
+                    (k, Value::String("[redacted]".into()))
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "preview": true,
+            "action": "deploy",
+            "account_id": ctx.key.id,
+            "plugin_id": plugin_id,
+            "session": name,
+            "creates_runtime": created,
+            "accelerator": accelerator,
+            "high_mem": high_mem,
+            "min_vram_mib": min_vram_mib,
+            "stop_on_failure": stop_on_failure,
+            "endpoints": endpoints,
+            "inputs": redacted_inputs,
+            "uses_secrets": !secrets.is_empty(),
+            "needs_drive": needs_drive,
+            "drive_warning": needs_drive.then_some("This plugin requests Google Drive access. Everything running in the runtime will be able to read and modify your Google Drive while mounted."),
+            "expected_rates": rates,
+        }))
     }
 
     pub fn deploy_plugin(
@@ -326,7 +507,14 @@ impl ColabCoordinator {
                 state.hf_token.clone(),
             )
         };
+        if settings.disabled_plugins.iter().any(|id| id == plugin_id) {
+            return Err(Error::invalid(
+                "plugin_id",
+                format!("plugin '{plugin_id}' is disabled in settings"),
+            ));
+        }
         let (env, secrets) = plugin.manifest.resolve_inputs(&inputs, token.as_deref())?;
+        let had_secrets = !secrets.is_empty();
         let endpoints = plugin
             .manifest
             .endpoints
@@ -393,6 +581,7 @@ impl ColabCoordinator {
                 .then_some(plugin.manifest.provision.min_vram_mib),
             max_attempts: settings.defaults.max_attempts,
             retry_delay_secs: settings.defaults.retry_delay_secs,
+            wait_for_capacity_secs: settings.defaults.wait_for_capacity_secs,
             on_exhausted: OnExhausted::StopAndFail,
         };
         let reserve = if created {
@@ -417,6 +606,8 @@ impl ColabCoordinator {
             log_tail: Vec::new(),
             endpoints,
             started_at_secs: now_secs(),
+            drive_step: None,
+            drive_consent_url: None,
         };
         let cancel = CancelToken::new();
         let target = if created {
@@ -440,7 +631,7 @@ impl ColabCoordinator {
             info.endpoint = Some(endpoint.clone());
             self.with_endpoint(&ctx.key, &endpoint, || {
                 let pin = self.pin_named_state(&ctx, &info.session, &endpoint)?;
-                self.register_deploy(&ctx, &info, &endpoint, false)?;
+                self.register_deploy(&ctx, &info, &endpoint, false, had_secrets)?;
                 Ok(pin.map(Arc::new))
             })?
         } else {
@@ -453,6 +644,7 @@ impl ColabCoordinator {
             pinned,
             worker_active: true,
             needs_recovery_check: false,
+            had_secrets,
         };
         {
             let mut state = self.state.lock().unwrap();
@@ -548,6 +740,7 @@ impl ColabCoordinator {
         run: &PluginRunInfo,
         endpoint: &str,
         created: bool,
+        had_secrets: bool,
     ) -> Result<()> {
         let key = &ctx.key;
         if key.mode == BackendMode::Mock
@@ -628,6 +821,19 @@ impl ColabCoordinator {
                         plugin_id: run.plugin_id.clone(),
                         created,
                         started_at_secs: run.started_at_secs,
+                        endpoints: run
+                            .endpoints
+                            .iter()
+                            .map(|ep| PersistedRunEndpoint {
+                                id: ep.id.clone(),
+                                label: ep.label.clone(),
+                                kind: ep.kind.clone(),
+                                remote_port: ep.remote_port,
+                                path: ep.path.clone(),
+                                health: ep.health.clone(),
+                            })
+                            .collect(),
+                        had_secrets,
                     }),
                 },
             );

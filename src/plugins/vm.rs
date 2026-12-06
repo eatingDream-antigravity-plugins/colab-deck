@@ -26,6 +26,10 @@ pub struct PluginRunInfo {
     pub log_tail: Vec<String>,
     pub endpoints: Vec<RunEndpointInfo>,
     pub started_at_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_step: Option<crate::drive::DriveStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_consent_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +259,25 @@ pub fn poll_vm_run(
     secrets: &[String],
     cancel: &CancelToken,
 ) -> Result<RunStatus> {
+    poll_vm_run_with_policy(
+        backend, account_id, auth_mode, state_file, session, run_id, secrets, false, cancel,
+    )
+}
+
+/// Poll `status.json` and `run.log`, withholding untrusted text if `withhold_unscrubbed` is set
+/// (e.g. a post-restart recovered run whose original secret values are no longer in host memory).
+#[allow(clippy::too_many_arguments)]
+pub fn poll_vm_run_with_policy(
+    backend: &dyn ColabBackend,
+    account_id: &str,
+    auth_mode: AuthMode,
+    state_file: &Path,
+    session: &str,
+    run_id: &str,
+    secrets: &[String],
+    withhold_unscrubbed: bool,
+    cancel: &CancelToken,
+) -> Result<RunStatus> {
     let header = run_header(run_id)?;
     let code = format!(
         r#"{header}
@@ -293,7 +316,22 @@ print("{RESULT_MARKER}" + json.dumps({{"status": st, "alive": alive, "log": log,
     let reply = out
         .result
         .ok_or_else(|| Error::new(ErrorKind::Parse, "plugin poll returned no JSON"))?;
-    Ok(parse_run_status(reply, secrets))
+    let mut parsed = parse_run_status(reply, secrets);
+    if withhold_unscrubbed {
+        parsed.outputs.clear();
+        parsed.log_tail = vec![
+            "Recovered run output withheld after restart because its secret inputs are no longer in host memory."
+                .into(),
+        ];
+        if parsed.state == "running" {
+            parsed.message = "Running (recovered; secret-bearing log output withheld)".into();
+        } else if parsed.state == "ready" {
+            parsed.message = "Ready (recovered)".into();
+        } else {
+            parsed.message = "Failed (recovered; secret-bearing log output withheld)".into();
+        }
+    }
+    Ok(parsed)
 }
 
 pub(super) fn parse_run_status(mut v: Value, secrets: &[String]) -> RunStatus {

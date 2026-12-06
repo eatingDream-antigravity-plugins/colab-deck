@@ -11,12 +11,12 @@ use crate::cli::{
     pin_session, valid_endpoint, validate_session_name, ColabBackend, HardwareProbe, ServerSession,
 };
 use crate::error::{Error, ErrorKind, Result};
-use crate::settings::{Accelerator, AuthMode, Defaults};
+use crate::settings::{default_wait_for_capacity_secs, Accelerator, AuthMode, Defaults};
 use crate::util::{now_secs, CancelToken};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Hard safety cap on allocation attempts so retries cannot fan out.
 pub const MAX_ATTEMPTS_CAP: u32 = 8;
@@ -42,6 +42,8 @@ pub struct ProvisionSpec {
     pub min_vram_mib: Option<u32>,
     pub max_attempts: u32,
     pub retry_delay_secs: u64,
+    #[serde(default = "default_wait_for_capacity_secs")]
+    pub wait_for_capacity_secs: u64,
     pub on_exhausted: OnExhausted,
 }
 
@@ -54,6 +56,7 @@ impl ProvisionSpec {
             min_vram_mib: defaults.min_vram_mib,
             max_attempts: defaults.max_attempts,
             retry_delay_secs: defaults.retry_delay_secs,
+            wait_for_capacity_secs: defaults.wait_for_capacity_secs,
             on_exhausted: OnExhausted::StopAndFail,
         }
     }
@@ -97,6 +100,13 @@ pub enum ProvisionEvent {
     AllocationFailed {
         attempt: u32,
         message: String,
+    },
+    WaitingForCapacity {
+        attempt: u32,
+        accelerator: Accelerator,
+        refused: u32,
+        waited_secs: u64,
+        max_wait_secs: u64,
     },
     Probed {
         attempt: u32,
@@ -290,170 +300,229 @@ pub(crate) fn provision_with_tracking(
             return Err(err);
         }
 
-        on_event(ProvisionEvent::Allocating {
-            attempt,
-            max_attempts,
-        });
+        let mut capacity_wait_started: Option<Instant> = None;
+        let mut capacity_refused: u32 = 0;
+        let mut attempt_started_at_secs;
 
-        let prior = if attempt == 1 {
-            existing.clone()
-        } else {
-            backend.sessions(account_id, auth_mode, state_file, cancel)?
-        };
-        if prior.len() as u32 + limit.reserved >= limit.max_concurrent
-            || prior
-                .iter()
-                .any(|s| s.name.as_deref() == Some(spec.name.as_str()))
-        {
-            return Err(Error::new(
-                ErrorKind::SessionLimitReached,
-                "session name or capacity is no longer available for allocation",
-            ));
-        }
-        let has_owner = |ep: &str| valid_endpoint(ep) && prior.iter().all(|s| s.endpoint != ep);
-        let staging = (!backend.is_mock())
-            .then(|| crate::util::PrivateDir::new(scratch_state, "allocation"))
-            .transpose()?;
-        let receipt = staging
-            .as_ref()
-            .and_then(|dir| dir.path().file_name()?.to_str());
-        let operation_file = staging.as_ref().map(|dir| dir.path().join("sessions.json"));
-        let started_at_secs = now_secs();
-        track(AllocationUpdate::Started {
-            started_at_secs,
-            receipt,
-            prior: &prior,
-        })?;
-        let create_res = backend.create_session_with_receipt(
-            account_id,
-            auth_mode,
-            state_file,
-            operation_file.as_deref().unwrap_or(state_file),
-            &spec.name,
-            spec.accelerator,
-            spec.high_mem,
-            cancel,
-        );
-
-        let mut register = |endpoint: &str| -> Result<()> {
-            if let Err(error) = track(AllocationUpdate::Assigned(endpoint)) {
-                let _ = stop_and_confirm(
-                    backend,
-                    account_id,
-                    auth_mode,
-                    state_file,
-                    scratch_state,
-                    Some(endpoint),
-                    &CancelToken::new(),
-                );
-                // The durable intent still refers to the private receipt if the
-                // process could not record the endpoint or confirm its release.
-                return Err(error);
+        let endpoint = loop {
+            if cancel.is_cancelled() {
+                let err = Error::new(ErrorKind::Cancelled, "provisioning cancelled");
+                on_event(ProvisionEvent::Failed {
+                    message: err.message.clone(),
+                });
+                return Err(err);
             }
-            on_event(ProvisionEvent::EndpointRecorded {
-                endpoint: endpoint.to_owned(),
+
+            on_event(ProvisionEvent::Allocating {
+                attempt,
+                max_attempts,
             });
-            Ok(())
-        };
-        let endpoint = match create_res {
-            Ok(endpoint) if has_owner(&endpoint) => {
-                if let Err(error) = register(&endpoint) {
-                    if let Some(staging) = staging {
-                        staging.keep();
-                    }
-                    return Err(error);
-                }
-                on_event(ProvisionEvent::Allocated { attempt });
-                endpoint
+
+            // Re-list sessions before every allocation request (except the very first request
+            // of attempt 1) so externally opened runtimes are never mistaken for leftovers.
+            let prior = if attempt == 1 && capacity_refused == 0 {
+                existing.clone()
+            } else {
+                backend.sessions(account_id, auth_mode, state_file, cancel)?
+            };
+            if prior.len() as u32 + limit.reserved >= limit.max_concurrent
+                || prior
+                    .iter()
+                    .any(|s| s.name.as_deref() == Some(spec.name.as_str()))
+            {
+                return Err(Error::new(
+                    ErrorKind::SessionLimitReached,
+                    "session name or capacity is no longer available for allocation",
+                ));
             }
-            Ok(_) => {
-                let pending = track(AllocationUpdate::Pending);
-                if let Some(staging) = staging {
-                    staging.keep();
-                }
-                pending?;
-                on_event(ProvisionEvent::CleanupPending { endpoint: None });
-                return Err(Error::new(ErrorKind::OrphanSuspected, "allocation reported success without an attributable endpoint; check the Colab account"));
-            }
-            Err(err) => {
-                // Only a new state record written by this CLI invocation proves attribution.
-                let attributed = err
-                    .context
-                    .get("provisioned_endpoint")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|ep| has_owner(ep))
-                    .map(str::to_owned);
-                if let Some(endpoint) = &attributed {
-                    if let Err(error) = register(endpoint) {
-                        if let Some(staging) = staging {
-                            staging.keep();
-                        }
-                        return Err(error);
-                    }
-                    on_event(ProvisionEvent::Reconciling { attempt });
-                    release_attempt(
+            let has_owner = |ep: &str| valid_endpoint(ep) && prior.iter().all(|s| s.endpoint != ep);
+            let staging = (!backend.is_mock())
+                .then(|| crate::util::PrivateDir::new(scratch_state, "allocation"))
+                .transpose()?;
+            let receipt = staging
+                .as_ref()
+                .and_then(|dir| dir.path().file_name()?.to_str());
+            let operation_file = staging.as_ref().map(|dir| dir.path().join("sessions.json"));
+            attempt_started_at_secs = now_secs();
+            track(AllocationUpdate::Started {
+                started_at_secs: attempt_started_at_secs,
+                receipt,
+                prior: &prior,
+            })?;
+            let create_res = backend.create_session_with_receipt(
+                account_id,
+                auth_mode,
+                state_file,
+                operation_file.as_deref().unwrap_or(state_file),
+                &spec.name,
+                spec.accelerator,
+                spec.high_mem,
+                cancel,
+            );
+
+            let mut register = |endpoint: &str| -> Result<()> {
+                if let Err(error) = track(AllocationUpdate::Assigned(endpoint)) {
+                    let _ = stop_and_confirm(
                         backend,
                         account_id,
                         auth_mode,
                         state_file,
                         scratch_state,
-                        attributed,
-                        track,
-                        on_event,
-                    )?;
-                    return Err(err);
+                        Some(endpoint),
+                        &CancelToken::new(),
+                    );
+                    // The durable intent still refers to the private receipt if the
+                    // process could not record the endpoint or confirm its release.
+                    return Err(error);
                 }
-                let rejected = err
-                    .context
-                    .get("allocation_rejected")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true);
-                let not_started = err
-                    .context
-                    .get("allocation_not_started")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true);
-                on_event(ProvisionEvent::AllocationFailed {
-                    attempt,
-                    message: err.message.clone(),
+                on_event(ProvisionEvent::EndpointRecorded {
+                    endpoint: endpoint.to_owned(),
                 });
-                if !rejected && !not_started {
+                Ok(())
+            };
+            match create_res {
+                Ok(endpoint) if has_owner(&endpoint) => {
+                    if let Err(error) = register(&endpoint) {
+                        if let Some(staging) = staging {
+                            staging.keep();
+                        }
+                        return Err(error);
+                    }
+                    on_event(ProvisionEvent::Allocated { attempt });
+                    break Some(endpoint);
+                }
+                Ok(_) => {
                     let pending = track(AllocationUpdate::Pending);
                     if let Some(staging) = staging {
                         staging.keep();
                     }
                     pending?;
                     on_event(ProvisionEvent::CleanupPending { endpoint: None });
-                    return Err(Error::new(
-                        ErrorKind::OrphanSuspected,
-                        format!("Allocation endpoint is unconfirmed; inspect the account before retrying. {}", err.message),
-                    ).with("pending_stop", true));
+                    return Err(Error::new(ErrorKind::OrphanSuspected, "allocation reported success without an attributable endpoint; check the Colab account"));
                 }
-                track(AllocationUpdate::Unassigned)?;
-                if !rejected || err.kind != ErrorKind::CapacityRefused {
-                    on_event(ProvisionEvent::Failed {
+                Err(err) => {
+                    // Only a new state record written by this CLI invocation proves attribution.
+                    let attributed = err
+                        .context
+                        .get("provisioned_endpoint")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|ep| has_owner(ep))
+                        .map(str::to_owned);
+                    if let Some(endpoint) = &attributed {
+                        if let Err(error) = register(endpoint) {
+                            if let Some(staging) = staging {
+                                staging.keep();
+                            }
+                            return Err(error);
+                        }
+                        on_event(ProvisionEvent::Reconciling { attempt });
+                        release_attempt(
+                            backend,
+                            account_id,
+                            auth_mode,
+                            state_file,
+                            scratch_state,
+                            attributed,
+                            track,
+                            on_event,
+                        )?;
+                        return Err(err);
+                    }
+                    let rejected = err
+                        .context
+                        .get("allocation_rejected")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true);
+                    let capacity_unavailable = err
+                        .context
+                        .get("capacity_unavailable")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true);
+                    let not_started = err
+                        .context
+                        .get("allocation_not_started")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true);
+                    if !rejected && !not_started {
+                        on_event(ProvisionEvent::AllocationFailed {
+                            attempt,
+                            message: err.message.clone(),
+                        });
+                        let pending = track(AllocationUpdate::Pending);
+                        if let Some(staging) = staging {
+                            staging.keep();
+                        }
+                        pending?;
+                        on_event(ProvisionEvent::CleanupPending { endpoint: None });
+                        return Err(Error::new(
+                            ErrorKind::OrphanSuspected,
+                            format!("Allocation endpoint is unconfirmed; inspect the account before retrying. {}", err.message),
+                        ).with("pending_stop", true));
+                    }
+                    track(AllocationUpdate::Unassigned)?;
+                    if capacity_unavailable
+                        && err.kind == ErrorKind::CapacityRefused
+                        && spec.wait_for_capacity_secs > 0
+                    {
+                        let since = *capacity_wait_started.get_or_insert_with(Instant::now);
+                        capacity_refused = capacity_refused.saturating_add(1);
+                        let waited_secs = since.elapsed().as_secs();
+                        let delay = if backend.is_mock() {
+                            0
+                        } else {
+                            spec.retry_delay_secs.max(1)
+                        };
+                        if waited_secs.saturating_add(delay) <= spec.wait_for_capacity_secs {
+                            on_event(ProvisionEvent::WaitingForCapacity {
+                                attempt,
+                                accelerator: spec.accelerator,
+                                refused: capacity_refused,
+                                waited_secs,
+                                max_wait_secs: spec.wait_for_capacity_secs,
+                            });
+                            if delay > 0 {
+                                sleep_cancellable(Duration::from_secs(delay), cancel)?;
+                            }
+                            continue;
+                        }
+                        on_event(ProvisionEvent::Failed {
+                            message: err.message.clone(),
+                        });
+                        return Err(err);
+                    }
+                    on_event(ProvisionEvent::AllocationFailed {
+                        attempt,
                         message: err.message.clone(),
                     });
-                    return Err(err);
-                }
-                last_err = Some(err);
-                if attempt < max_attempts {
-                    let delay = if backend.is_mock() {
-                        0
-                    } else {
-                        spec.retry_delay_secs
-                    };
-                    on_event(ProvisionEvent::Retrying {
-                        attempt: attempt + 1,
-                        delay_secs: delay,
-                    });
-                    if delay > 0 {
-                        sleep_cancellable(Duration::from_secs(delay), cancel)?;
+                    if !rejected || err.kind != ErrorKind::CapacityRefused {
+                        on_event(ProvisionEvent::Failed {
+                            message: err.message.clone(),
+                        });
+                        return Err(err);
                     }
+                    last_err = Some(err);
+                    if attempt < max_attempts {
+                        let delay = if backend.is_mock() {
+                            0
+                        } else {
+                            spec.retry_delay_secs
+                        };
+                        on_event(ProvisionEvent::Retrying {
+                            attempt: attempt + 1,
+                            delay_secs: delay,
+                        });
+                        if delay > 0 {
+                            sleep_cancellable(Duration::from_secs(delay), cancel)?;
+                        }
+                    }
+                    break None;
                 }
-                continue;
             }
         };
+        let Some(endpoint) = endpoint else {
+            continue;
+        };
+        let started_at_secs = attempt_started_at_secs;
 
         // The private session record keeps the hardware probe on this assignment.
         let hw = if spec.accelerator.is_gpu() {
@@ -675,6 +744,7 @@ mod tests {
             min_vram_mib: Some(70_000),
             max_attempts: 3,
             retry_delay_secs: 0,
+            wait_for_capacity_secs: 0,
             on_exhausted: OnExhausted::StopAndFail,
         };
         let mut events = Vec::new();
@@ -750,5 +820,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.hardware.vram_mib, Some(97_887));
+    }
+
+    #[test]
+    fn provision_waits_for_capacity_without_spending_attempts() {
+        let mock = MockBackend::empty();
+        mock.capacity_refusals
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+        let spec = ProvisionSpec {
+            name: "g4-wait".into(),
+            accelerator: Accelerator::G4,
+            high_mem: false,
+            min_vram_mib: None,
+            max_attempts: 1,
+            retry_delay_secs: 0,
+            wait_for_capacity_secs: 60,
+            on_exhausted: OnExhausted::StopAndFail,
+        };
+        let mut events = Vec::new();
+        let out = provision(
+            &mock,
+            ADC_ACCOUNT_ID,
+            AuthMode::Adc,
+            Path::new("/tmp/mock-state.json"),
+            Path::new("/tmp/mock-scratch.json"),
+            &spec,
+            SessionLimit {
+                max_concurrent: 2,
+                reserved: 0,
+            },
+            &CancelToken::new(),
+            &mut |e| events.push(e),
+        )
+        .expect("should succeed after waiting through two 503 capacity refusals");
+        assert_eq!(out.attempts, 1);
+        let wait_events = events
+            .iter()
+            .filter(|e| matches!(e, ProvisionEvent::WaitingForCapacity { attempt: 1, .. }))
+            .count();
+        assert_eq!(wait_events, 2);
     }
 }

@@ -27,6 +27,8 @@ struct MockVm {
     high_mem: bool,
     gpu_name: Option<String>,
     vram_mib: Option<u32>,
+    region: Option<String>,
+    drive_mounted: bool,
     watchdog_deadline_epoch: Option<f64>,
     watchdog_idle_s: Option<f64>,
     watchdog_cancelled: bool,
@@ -52,6 +54,8 @@ pub struct MockBackend {
     pub(crate) fail_watchdog_start: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) lose_allocation_reply: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) capacity_refusals: std::sync::atomic::AtomicU32,
     #[cfg(test)]
     pub(crate) sessions_gate: Mutex<()>,
     #[cfg(test)]
@@ -81,6 +85,8 @@ impl MockBackend {
                         high_mem: false,
                         gpu_name: Some("NVIDIA RTX PRO 6000 Blackwell".into()),
                         vram_mib: Some(97_887),
+                        region: Some("us-west1".into()),
+                        drive_mounted: false,
                         watchdog_deadline_epoch: Some(now + 5400.0),
                         watchdog_idle_s: Some(1800.0),
                         watchdog_cancelled: false,
@@ -93,6 +99,8 @@ impl MockBackend {
                         high_mem: false,
                         gpu_name: Some("Tesla T4".into()),
                         vram_mib: Some(15_360),
+                        region: Some("asia-east1".into()),
+                        drive_mounted: false,
                         watchdog_deadline_epoch: None,
                         watchdog_idle_s: None,
                         watchdog_cancelled: true,
@@ -113,6 +121,8 @@ impl MockBackend {
             fail_watchdog_start: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             lose_allocation_reply: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            capacity_refusals: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             sessions_gate: Mutex::new(()),
             #[cfg(test)]
@@ -143,6 +153,8 @@ impl MockBackend {
             #[cfg(test)]
             lose_allocation_reply: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            capacity_refusals: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
             sessions_gate: Mutex::new(()),
             #[cfg(test)]
             probe_gate: Mutex::new(()),
@@ -159,16 +171,21 @@ impl MockBackend {
         format!("m-s-mock-{:04}", *n)
     }
 
-    fn mock_rate(acc: Accelerator, high_mem: bool) -> f64 {
+    fn mock_rate(acc: Accelerator, high_mem: bool, vram_mib: Option<u32>) -> f64 {
         match (acc, high_mem && acc.supports_high_mem()) {
             (Accelerator::None, false) => 0.08,
             (Accelerator::None, true) => 0.26,
             (Accelerator::T4, false) => 1.07,
             (Accelerator::T4, true) => 1.41,
             (Accelerator::L4, _) => 1.54,
-            (Accelerator::G4, _) => 8.90,
-            (Accelerator::A100, false) => 5.30,
-            (Accelerator::A100, true) => 6.77,
+            (Accelerator::G4, _) => 11.20,
+            (Accelerator::A100, hi) => {
+                if vram_mib.is_some_and(|v| v >= 70_000) || hi {
+                    13.10
+                } else {
+                    9.59
+                }
+            }
             (Accelerator::H100, _) => 18.05,
             (Accelerator::TpuV5e1, _) => 2.92,
             (Accelerator::TpuV6e1, _) => 4.08,
@@ -207,11 +224,15 @@ impl ColabBackend for MockBackend {
         EnvironmentCheck {
             colab_found: true,
             colab_path: Some("/mock/bin/colab".into()),
-            colab_version: Some("Version: 0.8.0 (demo)".into()),
+            colab_version: Some("Version: 0.8.1 (demo)".into()),
+            colab_version_ok: Some(true),
             ssh_key_ready: true,
             adc_file_present: true,
             auth_mode,
             backend: "mock".into(),
+            unadopted_cli_sessions: 0,
+            install_hint: "uv tool install google-colab-cli".into(),
+            login_hint: "gcloud auth application-default login".into(),
         }
     }
 
@@ -261,6 +282,7 @@ impl ColabBackend for MockBackend {
                     "DEFAULT".into()
                 },
                 status: Some("Connected".into()),
+                region: vm.region.clone(),
             })
             .collect())
     }
@@ -287,7 +309,7 @@ impl ColabBackend for MockBackend {
         let rate: f64 = acc
             .vms
             .iter()
-            .map(|vm| Self::mock_rate(vm.accelerator, vm.high_mem))
+            .map(|vm| Self::mock_rate(vm.accelerator, vm.high_mem, vm.vram_mib))
             .sum();
         acc.balance_cu = (acc.balance_cu - rate * (1.0 / 3600.0)).max(0.0);
         Ok(UsageReading {
@@ -308,6 +330,39 @@ impl ColabBackend for MockBackend {
         cancel: &CancelToken,
     ) -> Result<String> {
         cancel.check()?;
+        #[cfg(test)]
+        {
+            let mut refused = false;
+            loop {
+                let cur = self
+                    .capacity_refusals
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let Some(next) = cur.checked_sub(1) else {
+                    break;
+                };
+                if self
+                    .capacity_refusals
+                    .compare_exchange(
+                        cur,
+                        next,
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    refused = true;
+                    break;
+                }
+            }
+            if refused {
+                return Err(Error::new(
+                    ErrorKind::CapacityRefused,
+                    "[colab] Backend returned HTTP 503 while allocating GPU",
+                )
+                .with("allocation_rejected", true)
+                .with("capacity_unavailable", true));
+            }
+        }
         let ep = self.alloc_endpoint();
         let mut guard = self.accounts.lock().unwrap();
         let acc = guard
@@ -331,6 +386,8 @@ impl ColabBackend for MockBackend {
             high_mem: high_mem && accelerator.supports_high_mem(),
             gpu_name,
             vram_mib,
+            region: Some("us-central1".into()),
+            drive_mounted: false,
             watchdog_deadline_epoch: None,
             watchdog_idle_s: None,
             watchdog_cancelled: false,
@@ -561,6 +618,18 @@ impl ColabBackend for MockBackend {
                     "cancelled": vm.watchdog_cancelled,
                     "runtime_addr": true,
                     "alive": vm.watchdog_alive
+                })),
+                ..Default::default()
+            });
+        }
+        if code.contains("/proc/mounts") && code.contains("fuse.drive") {
+            let folder = vm.drive_mounted.then_some("/content/drive/MyDrive");
+            return Ok(ExecOutput {
+                result: Some(json!({
+                    "mounted": vm.drive_mounted,
+                    "folder": folder,
+                    "mounts": if vm.drive_mounted { vec!["drive /content/drive fuse.drive rw 0 0"] } else { vec![] },
+                    "entries": if vm.drive_mounted { vec!["MyDrive"] } else { vec![] },
                 })),
                 ..Default::default()
             });

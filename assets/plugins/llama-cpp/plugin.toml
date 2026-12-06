@@ -1,15 +1,21 @@
 api = 1
 id = "llama-cpp"
-version = "0.1.0"
+version = "0.2.0"
 needs = ["hf_token"]
 
 [name]
 en = "Deploy a GGUF model"
 zh-CN = "一键部署 GGUF 模型"
+zh-TW = "一鍵部署 GGUF 模型"
+ja = "GGUF モデルをデプロイ"
+ko = "GGUF 모델 배포"
 
 [description]
-en = "Serve a Hugging Face GGUF model with llama.cpp on a Colab GPU (OpenAI-compatible API + Web Chat) with automatic VRAM quantisation selection."
-zh-CN = "在 Colab GPU 上通过 llama.cpp 部署 Hugging Face GGUF 模型（提供 OpenAI 兼容 API 与网页聊天），自动匹配显存放得下的最佳量化。"
+en = "Serve a Hugging Face GGUF model with llama.cpp on a Colab GPU (OpenAI-compatible API + Web Chat) with automatic VRAM quantisation, optional vision projector (mmproj), and speculative decoding (MTP)."
+zh-CN = "在 Colab GPU 上通过 llama.cpp 部署 Hugging Face GGUF 模型（提供 OpenAI 兼容 API 与网页聊天），自动匹配显存放得下的最佳量化，支持视觉投影（mmproj）与投机解码（MTP）。"
+zh-TW = "在 Colab GPU 上透過 llama.cpp 部署 Hugging Face GGUF 模型（提供 OpenAI 相容 API 與網頁聊天），自動匹配顯存放得下的最佳量化，支援視覺投影（mmproj）與推測解碼（MTP）。"
+ja = "Colab の GPU 上で llama.cpp を使って Hugging Face GGUF モデルを提供し（OpenAI 互換 API + Web チャット）、VRAM に合う最適な量子化・mmproj・MTP を自動で設定します。"
+ko = "Colab GPU에서 llama.cpp로 Hugging Face GGUF 모델을 서비스하며(OpenAI 호환 API + 웹 채팅), VRAM에 맞는 최적 양자화·mmproj·MTP를 자동으로 설정합니다."
 
 [provision]
 accelerator = "G4"
@@ -73,11 +79,52 @@ en = "KV cache type"
 zh-CN = "KV 缓存类型"
 
 [[inputs]]
+id = "mmproj"
+type = "text"
+default = "auto"
+[inputs.label]
+en = "Vision projector (mmproj)"
+zh-CN = "视觉投影文件（mmproj）"
+[inputs.help]
+en = "auto loads one if present in the repo (f16 preferred), none disables it, or enter part of a filename."
+zh-CN = "auto：仓库里有就自动加载（优先 f16）；none：不加载；也可填写文件名片段。"
+
+[[inputs]]
+id = "mtp"
+type = "select"
+options = ["auto", "on", "off"]
+default = "auto"
+[inputs.label]
+en = "Speculative decoding (MTP)"
+zh-CN = "投机解码（MTP）"
+
+[[inputs]]
+id = "llama_tag"
+type = "text"
+default = "pinned"
+[inputs.label]
+en = "llama.cpp build"
+zh-CN = "llama.cpp 构建版本"
+[inputs.help]
+en = "pinned uses the SHA-256 attested build, latest fetches the newest prebuilt CUDA release, or specify a tag like b12430."
+zh-CN = "pinned 使用 SHA-256 校验过的版本；latest 获取最新预编译 CUDA 版本；或填写具体标签（如 b12430）。"
+
+[[inputs]]
 id = "api_key"
 type = "secret"
 [inputs.label]
 en = "API key (optional)"
 zh-CN = "API 密钥（可选）"
+
+[[inputs]]
+id = "extra_args"
+type = "text"
+[inputs.label]
+en = "Extra llama-server arguments"
+zh-CN = "额外的 llama-server 参数"
+[inputs.help]
+en = "Optional CLI flags appended to llama-server (host/port/api-key overrides are blocked)."
+zh-CN = "附加给 llama-server 的可选命令行参数（禁止覆盖 host/port/api-key）。"
 
 [run]
 script = "worker.py"

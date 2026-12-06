@@ -20,6 +20,10 @@ pub enum ErrorKind {
     ConnectionLost,
     ExecTimeout,
     OrphanSuspected,
+    ExtensionNotDue,
+    DriveNotConnected,
+    CodeFailed,
+    CodeLimitReached,
     Cancelled,
     Parse,
     Http,
@@ -140,6 +144,10 @@ impl Error {
             ErrorKind::CapacityRefused | ErrorKind::NotEntitled | ErrorKind::AllocationTimeout => {
                 "no_gpu"
             }
+            ErrorKind::ExtensionNotDue => "extension_not_due",
+            ErrorKind::DriveNotConnected => "drive_not_connected",
+            ErrorKind::CodeFailed => "code_failed",
+            ErrorKind::CodeLimitReached => "code_limit",
             ErrorKind::SessionGone => "not_found",
             ErrorKind::PortReserved => "port_8080",
             ErrorKind::PortInUse => "port_in_use",
@@ -261,6 +269,22 @@ impl Error {
             "watchdog_unconfirmed" => (
                 "Couldn't confirm auto-stop. Check the session.".into(),
                 "自动停止没有确认成功，请检查这个会话。".into(),
+            ),
+            "extension_not_due" => (
+                "This session already has enough auto-stop time left. Extend it closer to its deadline.".into(),
+                "该会话剩余的自动停止时间仍充足，临近截止时再延长。".into(),
+            ),
+            "drive_not_connected" => (
+                "Google Drive was not connected to this runtime.".into(),
+                "未能将 Google 云端硬盘挂载到该运行时。".into(),
+            ),
+            "code_failed" => (
+                "Remote code exited with an error.".into(),
+                "远端代码执行返回错误。".into(),
+            ),
+            "code_limit" => (
+                "Too many code runs are active at once (max 4). Wait for one to finish or cancel it.".into(),
+                "同时运行的代码任务已达上限（最多 4 个），请等待结束或取消一个。".into(),
             ),
             _ => (
                 "Colab CLI returned an error.".into(),

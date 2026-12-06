@@ -2,6 +2,7 @@ mod account_ops;
 pub mod coordinator;
 mod deploy_ops;
 mod deploy_runner;
+mod exec_ops;
 pub mod html;
 mod provision_ops;
 mod refresh_ops;

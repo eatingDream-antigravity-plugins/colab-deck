@@ -84,8 +84,22 @@ impl Accelerator {
     }
 
     /// Accelerators that only offer a single machine shape ignore `--high-mem`.
+    /// Only CPU (`NONE`), `T4`, and `A100` accept `--high-mem` on Colab; passing
+    /// it for `L4`, `G4`, `H100`, `V5E1`, or `V6E1` is either ignored or rejected.
     pub fn supports_high_mem(self) -> bool {
-        !matches!(self, Self::L4 | Self::TpuV5e1 | Self::TpuV6e1)
+        matches!(self, Self::None | Self::T4 | Self::A100)
+    }
+
+    /// Concrete GPU memory sizes (GiB) this accelerator can be assigned.
+    pub fn vram_choices_gib(self) -> &'static [u32] {
+        match self {
+            Self::T4 => &[15],
+            Self::L4 => &[22],
+            Self::A100 => &[40, 80],
+            Self::H100 => &[80],
+            Self::G4 => &[96],
+            Self::None | Self::TpuV5e1 | Self::TpuV6e1 => &[],
+        }
     }
 }
 
@@ -195,11 +209,17 @@ pub struct Defaults {
     pub min_vram_mib: Option<u32>,
     pub max_attempts: u32,
     pub retry_delay_secs: u64,
+    #[serde(default = "default_wait_for_capacity_secs")]
+    pub wait_for_capacity_secs: u64,
     pub max_concurrent_sessions: u32,
     pub guard: GuardPolicy,
     pub watchdog_grace_secs: u64,
     pub poll_active_secs: u64,
     pub poll_idle_secs: u64,
+}
+
+pub fn default_wait_for_capacity_secs() -> u64 {
+    1800
 }
 
 impl Default for Defaults {
@@ -210,6 +230,7 @@ impl Default for Defaults {
             min_vram_mib: None,
             max_attempts: 3,
             retry_delay_secs: 8,
+            wait_for_capacity_secs: default_wait_for_capacity_secs(),
             max_concurrent_sessions: 2,
             guard: GuardPolicy::default(),
             watchdog_grace_secs: 300,
@@ -239,6 +260,12 @@ impl Defaults {
         if self.min_vram_mib.is_some_and(|m| m > 0) && !self.accelerator.is_gpu() {
             return Err(Error::invalid("min_vram_mib", "requires a GPU accelerator"));
         }
+        if self.wait_for_capacity_secs > 14_400 {
+            return Err(Error::invalid(
+                "wait_for_capacity_secs",
+                "must be 0..=14400 seconds",
+            ));
+        }
         self.guard.validate()?;
         Ok(())
     }
@@ -255,6 +282,10 @@ pub struct Settings {
     pub theme: String,
     #[serde(default = "default_last_host_theme", alias = "lastHostTheme")]
     pub last_host_theme: String,
+    #[serde(default)]
+    pub disabled_plugins: Vec<String>,
+    #[serde(default)]
+    pub pinned_plugins: Vec<String>,
     pub defaults: Defaults,
 }
 
@@ -274,6 +305,8 @@ impl Default for Settings {
             locale: "zh-CN".to_owned(),
             theme: default_theme(),
             last_host_theme: default_last_host_theme(),
+            disabled_plugins: Vec::new(),
+            pinned_plugins: Vec::new(),
             defaults: Defaults::default(),
         }
     }
@@ -295,7 +328,10 @@ pub struct SettingsPatch {
     pub min_vram_mib: Option<Option<u32>>,
     pub max_attempts: Option<u32>,
     pub retry_delay_secs: Option<u64>,
+    pub wait_for_capacity_secs: Option<u64>,
     pub max_concurrent_sessions: Option<u32>,
+    pub disabled_plugins: Option<Vec<String>>,
+    pub pinned_plugins: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present_nullable")]
     pub max_runtime_secs: Option<Option<u64>>,
     #[serde(default, deserialize_with = "present_nullable")]
@@ -557,8 +593,17 @@ impl Settings {
         if let Some(v) = patch.retry_delay_secs {
             cur.defaults.retry_delay_secs = v.clamp(1, 120);
         }
+        if let Some(v) = patch.wait_for_capacity_secs {
+            cur.defaults.wait_for_capacity_secs = v.min(14_400);
+        }
         if let Some(v) = patch.max_concurrent_sessions {
             cur.defaults.max_concurrent_sessions = v.clamp(1, 8);
+        }
+        if let Some(list) = patch.disabled_plugins {
+            cur.disabled_plugins = sanitize_plugin_id_list("disabled_plugins", list)?;
+        }
+        if let Some(list) = patch.pinned_plugins {
+            cur.pinned_plugins = sanitize_plugin_id_list("pinned_plugins", list)?;
         }
         if let Some(v) = patch.max_runtime_secs {
             cur.defaults.guard.max_runtime_secs = v.filter(|&secs| secs != 0);
@@ -581,6 +626,32 @@ impl Settings {
         cur.defaults.validate()?;
         Ok(self)
     }
+}
+
+fn sanitize_plugin_id_list(field: &str, items: Vec<String>) -> Result<Vec<String>> {
+    if items.len() > 32 {
+        return Err(Error::invalid(field, "at most 32 plugin IDs allowed"));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for raw in items {
+        let id = raw.trim();
+        let valid = !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
+        if !valid {
+            return Err(Error::invalid(field, format!("invalid plugin id {raw:?}")));
+        }
+        if !out.iter().any(|existing| existing == id) {
+            out.push(id.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -622,11 +693,20 @@ mod tests {
     #[test]
     fn accelerator_flags_and_high_mem_rules() {
         assert_eq!(Accelerator::G4.new_flags(), vec!["--gpu", "G4"]);
-        for accelerator in [Accelerator::L4, Accelerator::TpuV5e1, Accelerator::TpuV6e1] {
+        for accelerator in [
+            Accelerator::L4,
+            Accelerator::G4,
+            Accelerator::H100,
+            Accelerator::TpuV5e1,
+            Accelerator::TpuV6e1,
+        ] {
             assert!(!accelerator.supports_high_mem());
         }
-        assert!(Accelerator::G4.supports_high_mem());
-        assert!(Accelerator::A100.supports_high_mem());
+        for accelerator in [Accelerator::None, Accelerator::T4, Accelerator::A100] {
+            assert!(accelerator.supports_high_mem());
+        }
+        assert_eq!(Accelerator::A100.vram_choices_gib(), &[40, 80]);
+        assert_eq!(Accelerator::G4.vram_choices_gib(), &[96]);
         assert_eq!(Accelerator::TpuV6e1.new_flags(), vec!["--tpu", "v6e1"]);
         assert_eq!(Accelerator::from_label("CPU"), Some(Accelerator::None));
     }

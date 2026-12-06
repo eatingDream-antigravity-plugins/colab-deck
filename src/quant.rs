@@ -16,14 +16,7 @@ pub const FALLBACK_CTX: u32 = 32_768;
 pub const MIN_AUTO_CTX: u32 = 8_192;
 
 pub fn vram_choices_gib(accelerator: Accelerator) -> &'static [u32] {
-    match accelerator {
-        Accelerator::T4 => &[15],
-        Accelerator::L4 => &[22],
-        Accelerator::A100 => &[40, 80],
-        Accelerator::H100 => &[80],
-        Accelerator::G4 => &[96],
-        Accelerator::None | Accelerator::TpuV5e1 | Accelerator::TpuV6e1 => &[],
-    }
+    accelerator.vram_choices_gib()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

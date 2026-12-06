@@ -27,21 +27,114 @@ const MEASURE_HOLD: u64 = 120;
 const UNMANAGED_RETENTION: u64 = 600;
 
 /// Reference community-measured burn rates (CU/h) used only before live measurement.
-pub fn published_rate(accelerator: Accelerator, high_mem: bool) -> f64 {
+///
+/// Reflects 2026 community measurements (`G4` 11.20, `A100` 40 GB std 9.59, `A100` 80 GB
+/// high-RAM 13.10, `H100` 18.05, `L4` 1.54, `T4` 1.07/1.41, CPU 0.08/0.26, TPUs 2.92/4.08).
+pub fn published_rate_for(
+    accelerator: Accelerator,
+    high_mem: bool,
+    vram_gib: Option<u32>,
+) -> Option<f64> {
     let hm = high_mem && accelerator.supports_high_mem();
-    match (accelerator, hm) {
-        (Accelerator::None, false) => 0.08,
-        (Accelerator::None, true) => 0.26,
-        (Accelerator::T4, false) => 1.07,
-        (Accelerator::T4, true) => 1.41,
-        (Accelerator::L4, _) => 1.54,
-        (Accelerator::G4, _) => 8.90,
-        (Accelerator::A100, false) => 5.30,
-        (Accelerator::A100, true) => 6.77,
-        (Accelerator::H100, _) => 18.05,
-        (Accelerator::TpuV5e1, _) => 2.92,
-        (Accelerator::TpuV6e1, _) => 4.08,
-    }
+    let rate = match (accelerator, hm, vram_gib) {
+        (Accelerator::None, false, _) => 0.08,
+        (Accelerator::None, true, _) => 0.26,
+        (Accelerator::T4, false, _) => 1.07,
+        (Accelerator::T4, true, _) => 1.41,
+        (Accelerator::L4, ..) => 1.54,
+        (Accelerator::G4, ..) => 11.20,
+        (Accelerator::A100, false, Some(40) | None) => 9.59,
+        (Accelerator::A100, true, Some(80) | None) => 13.10,
+        (Accelerator::A100, ..) => return None,
+        (Accelerator::H100, ..) => 18.05,
+        (Accelerator::TpuV5e1, ..) => 2.92,
+        (Accelerator::TpuV6e1, ..) => 4.08,
+    };
+    Some(rate)
+}
+
+/// Scalar fallback published burn rate (CU/h) for an accelerator and shape.
+pub fn published_rate(accelerator: Accelerator, high_mem: bool) -> f64 {
+    published_rate_for(accelerator, high_mem, None).unwrap_or(9.59)
+}
+
+/// Estimated burn rate for one concrete card size (e.g. A100 40 GB vs 80 GB).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpectedRate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_gib: Option<u32>,
+    pub high_mem: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cu_per_hour: Option<f64>,
+    pub source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured_at_epoch: Option<u64>,
+}
+
+/// Build per-VRAM-tier expected burn rates for an accelerator (e.g. A100 40 GB & 80 GB).
+pub fn expected_rates_for(
+    accelerator: Accelerator,
+    high_mem: bool,
+    min_vram_mib: Option<u32>,
+    ledger: &LedgerData,
+) -> Vec<ExpectedRate> {
+    let hm = high_mem && accelerator.supports_high_mem();
+    let choices = accelerator.vram_choices_gib();
+    let tiers: Vec<Option<u32>> = if choices.len() >= 2 {
+        let min_mib = min_vram_mib.filter(|&m| m > 0);
+        let filtered: Vec<Option<u32>> = choices
+            .iter()
+            .copied()
+            .filter(|&gib| min_mib.is_none_or(|m| gib.saturating_mul(1024) >= m))
+            .map(Some)
+            .collect();
+        if filtered.is_empty() {
+            choices.iter().copied().map(Some).collect()
+        } else {
+            filtered
+        }
+    } else {
+        vec![None]
+    };
+    tiers
+        .into_iter()
+        .map(|vram_gib| {
+            let key = LedgerData::hw_key_with_vram(accelerator, hm, vram_gib);
+            if let Some(&rate) = ledger.hardware_rates.get(&key) {
+                return ExpectedRate {
+                    vram_gib,
+                    high_mem: hm,
+                    cu_per_hour: Some(rate),
+                    source: "measured",
+                    measured_at_epoch: ledger.hardware_rate_recorded_at.get(&key).copied(),
+                };
+            }
+            if vram_gib.is_none() {
+                let base = LedgerData::hw_key_str(accelerator, hm);
+                if let Some(&rate) = ledger.hardware_rates.get(base) {
+                    return ExpectedRate {
+                        vram_gib: None,
+                        high_mem: hm,
+                        cu_per_hour: Some(rate),
+                        source: "measured",
+                        measured_at_epoch: ledger.hardware_rate_recorded_at.get(base).copied(),
+                    };
+                }
+            }
+            let published = published_rate_for(accelerator, hm, vram_gib);
+            ExpectedRate {
+                vram_gib,
+                high_mem: hm,
+                cu_per_hour: published,
+                source: if published.is_some() {
+                    "published"
+                } else {
+                    "unknown"
+                },
+                measured_at_epoch: None,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -506,12 +599,6 @@ pub(crate) fn attribute_rates_with_history(
         if let Some(rate) = rate {
             out.insert(session.endpoint.clone(), rate);
         }
-        if let (Some(value), Some(acc)) = (measured, session.accelerator) {
-            ledger
-                .hardware_rates
-                .insert(LedgerData::hw_key(acc, session.high_mem()), value);
-        }
-        let share = rate.map(|(value, _)| value);
         let tracked_idx = ep_to_session
             .get(session.endpoint.as_str())
             .copied()
@@ -521,6 +608,20 @@ pub(crate) fn attribute_rates_with_history(
                     .as_deref()
                     .and_then(|n| name_to_session.get(n).copied())
             });
+        if let (Some(value), Some(acc)) = (measured, session.accelerator) {
+            let base_key = LedgerData::hw_key(acc, session.high_mem());
+            ledger.hardware_rates.insert(base_key.clone(), value);
+            ledger.hardware_rate_recorded_at.insert(base_key, now_secs);
+            let tracked_vram = tracked_idx
+                .and_then(|i| ledger.sessions.get(i))
+                .and_then(|row| row.vram_mib);
+            if let Some(bucket) = LedgerData::vram_gib_bucket(acc, tracked_vram) {
+                let tier_key = LedgerData::hw_key_with_vram(acc, session.high_mem(), Some(bucket));
+                ledger.hardware_rates.insert(tier_key.clone(), value);
+                ledger.hardware_rate_recorded_at.insert(tier_key, now_secs);
+            }
+        }
+        let share = rate.map(|(value, _)| value);
         if let Some(tracked) = tracked_idx
             .and_then(|i| ledger.sessions.get_mut(i))
             .filter(|row| row.name != "[?]")
@@ -595,11 +696,23 @@ pub fn session_estimated_rate(
     if let Some(r) = session.measured_rate_cu_per_hour {
         return (r, true);
     }
+    let vram_bucket = LedgerData::vram_gib_bucket(session.accelerator, session.vram_mib);
+    if vram_bucket.is_some() {
+        let tier_k =
+            LedgerData::hw_key_with_vram(session.accelerator, session.high_mem, vram_bucket);
+        if let Some(&r) = ledger.hardware_rates.get(&tier_k) {
+            return (r, false);
+        }
+    }
     let hw_k = LedgerData::hw_key_str(session.accelerator, session.high_mem);
     if let Some(&r) = ledger.hardware_rates.get(hw_k) {
         return (r, false);
     }
-    (published_rate(session.accelerator, session.high_mem), false)
+    (
+        published_rate_for(session.accelerator, session.high_mem, vram_bucket)
+            .unwrap_or_else(|| published_rate(session.accelerator, session.high_mem)),
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -619,6 +732,7 @@ mod tests {
             shape: "Standard".into(),
             variant: "GPU".into(),
             status: None,
+            region: None,
         }
     }
 
@@ -635,6 +749,8 @@ mod tests {
             high_mem: session.high_mem(),
             gpu: None,
             vram_mib: None,
+            region: None,
+            drive_connected_at: None,
             policy: GuardPolicy::default(),
             spend: SpendMeterState::new(now),
             watchdog: None,
@@ -812,7 +928,7 @@ mod tests {
             Some("Local_Model-01.")
         );
         assert_eq!(observation.spend.started_at_secs, 3600);
-        assert_eq!(observation.spend.spend(), Some(8.90));
+        assert_eq!(observation.spend.spend(), Some(11.20));
         assert!(observation.spend.estimated);
         for endpoint in ["runtime-ended", "runtime-link"] {
             let observation = &ledger.observed_unmanaged[endpoint];
@@ -824,8 +940,9 @@ mod tests {
 
         fs::remove_file(history).unwrap();
         let at = 10_800;
+        // Total weight = 11.20 (G4) + 1.07 (T4) + 1.07 (T4) = 13.34; 2x weight = 26.68 -> G4 share = 22.40.
         attribute_rates_with_history(
-            Some(&reading(22.08, 3, at)),
+            Some(&reading(26.68, 3, at)),
             Some(&live),
             &mut ledger,
             account,
@@ -834,7 +951,7 @@ mod tests {
         );
         let observation = &ledger.observed_unmanaged["runtime-history"];
         assert_eq!(observation.start_source, StartSource::CliHistory);
-        assert!((observation.spend.spend().unwrap() - 26.7).abs() < 1e-6);
+        assert!((observation.spend.spend().unwrap() - 33.60).abs() < 1e-6);
     }
 
     #[test]
