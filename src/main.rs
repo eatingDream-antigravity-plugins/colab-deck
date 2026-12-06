@@ -1,4 +1,6 @@
-use colab_mcp::ctl::{run_ctl_with_coordinator, split_global_flags, CTL_USAGE};
+use colab_mcp::ctl::{
+    needs_active_coordinator, run_ctl_with_coordinator, split_global_flags, CTL_USAGE,
+};
 use colab_mcp::mcp::coordinator::ColabCoordinator;
 use colab_mcp::mcp::server::serve_stdio;
 use std::env;
@@ -66,7 +68,11 @@ fn main() {
             );
             process::exit(1);
         };
-        let coord = ColabCoordinator::new(data_dir, force_mock);
+        let coord = if needs_active_coordinator(&parsed.rest) {
+            ColabCoordinator::new(data_dir, force_mock)
+        } else {
+            ColabCoordinator::new_passive(data_dir, force_mock)
+        };
         let res = run_ctl_with_coordinator(&parsed.rest, &coord);
         coord.shutdown();
         match res {

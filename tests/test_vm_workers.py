@@ -12,11 +12,11 @@ from unittest.mock import MagicMock, Mock, mock_open, patch
 from urllib.error import HTTPError
 
 
-def load_asset(relative_path):
+def load_asset(relative_path, env=None):
     file = Path(__file__).resolve().parents[1] / "assets" / relative_path
     spec = importlib.util.spec_from_file_location("worker_fixture", file)
     module = importlib.util.module_from_spec(spec)
-    with patch.dict(os.environ, {}, clear=True):
+    with patch.dict(os.environ, env or {}, clear=True):
         spec.loader.exec_module(module)
     return module
 
@@ -538,6 +538,360 @@ class WorkerSafety(unittest.TestCase):
         # Secret redaction
         with patch.object(nb_worker, "SECRETS", ["top-secret-token-xyz"]):
             self.assertEqual(nb_worker.redact("got top-secret-token-xyz here"), "got *** here")
+
+    def test_notebook_job_per_run_isolated_outputs_and_cross_run_confinement(self):
+        worker_a = load_asset(
+            "plugins/notebook-job/worker.py",
+            env={"PLUGIN_RUN_ID": "run-alpha-1", "PLUGIN_RUN_DIR": "/root/.colab-mcp/runs/run-alpha-1"},
+        )
+        worker_b = load_asset(
+            "plugins/notebook-job/worker.py",
+            env={"PLUGIN_RUN_ID": "run-beta-2", "PLUGIN_RUN_DIR": "/root/.colab-mcp/runs/run-beta-2"},
+        )
+        self.assertEqual(worker_a.RUN_OUTPUTS, "/content/outputs/run-alpha-1")
+        self.assertEqual(worker_b.RUN_OUTPUTS, "/content/outputs/run-beta-2")
+        self.assertNotEqual(worker_a.RUN_OUTPUTS, worker_b.RUN_OUTPUTS)
+
+        # Slug sanitization strips invalid chars, rejects '.' / '..', and falls back safely.
+        self.assertEqual(worker_a.run_output_slug("run 1/2?3!", "/runs/fallback"), "run123")
+        self.assertEqual(worker_a.run_output_slug("..", "/runs/from-dir/"), "from-dir")
+        self.assertEqual(worker_a.run_output_slug(".", "/runs/.."), "manual")
+        self.assertEqual(worker_a.run_output_slug("", ""), "manual")
+        self.assertEqual(worker_a.run_output_slug("/../", "/runs/."), "manual")
+
+        # Two concurrent runs on one VM cannot traverse or symlink across run output directories.
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "outputs"
+            run_a_dir = base / worker_a.RUN_SLUG
+            run_b_dir = base / worker_b.RUN_SLUG
+            run_a_dir.mkdir(parents=True)
+            run_b_dir.mkdir(parents=True)
+            a_file = run_a_dir / "exp.executed.ipynb"
+            b_file = run_b_dir / "secret.executed.ipynb"
+            a_file.write_text('{"cells": []}', encoding="utf-8")
+            b_file.write_text('{"secret": true}', encoding="utf-8")
+            cross_link = run_a_dir / "peek.ipynb"
+            os.symlink(b_file, cross_link)
+
+            kind, _resolved, fh = worker_a._confined_open(str(run_a_dir), str(a_file))
+            self.assertEqual(kind, "file")
+            with fh:
+                self.assertEqual(fh.read(), b'{"cells": []}')
+
+            for forbidden in (
+                b_file,
+                run_a_dir / ".." / worker_b.RUN_SLUG / "secret.executed.ipynb",
+                cross_link,
+            ):
+                with self.assertRaises(
+                    (PermissionError, OSError), msg=f"cross-run access allowed for {forbidden}"
+                ):
+                    worker_a._confined_open(str(run_a_dir), str(forbidden))
+
+            # results_server serves ONLY RUN_OUTPUTS (not the shared parent OUTPUTS directory).
+            captured = {}
+
+            def fake_server(addr, handler):
+                captured["addr"] = addr
+                captured["directory"] = handler.keywords["directory"]
+                return MagicMock()
+
+            with (
+                patch.object(worker_a, "RUN_OUTPUTS", str(run_a_dir)),
+                patch.object(worker_a, "PORT", 8123),
+                patch.object(worker_a.http.server, "ThreadingHTTPServer", side_effect=fake_server),
+            ):
+                worker_a.results_server()
+            self.assertEqual(captured["addr"], ("127.0.0.1", 8123))
+            self.assertEqual(captured["directory"], str(run_a_dir))
+
+            # main() saves executed notebook/HTML inside RUN_OUTPUTS and exposes outputs_dir.
+            run_dir = Path(td) / "run-meta"
+            hb_file = Path(td) / "hb"
+            status_calls = []
+
+            class FakeNB(dict):
+                def __init__(self):
+                    super().__init__(cells=[], metadata={})
+                    self.cells = []
+                    self.metadata = {}
+
+            fake_srv = MagicMock()
+            with (
+                patch.object(worker_a, "RUN_DIR", str(run_dir)),
+                patch.object(worker_a, "RUN_OUTPUTS", str(run_a_dir)),
+                patch.object(worker_a, "STATUS_FILE", str(run_dir / "status.json")),
+                patch.object(worker_a, "HEARTBEAT", str(hb_file)),
+                patch.object(worker_a, "NOTEBOOK", "https://example.com/train.ipynb"),
+                patch.object(worker_a, "PARAMETERS", ""),
+                patch.object(worker_a.signal, "signal"),
+                patch.object(worker_a.os, "umask"),
+                patch.object(worker_a, "results_server", return_value=fake_srv),
+                patch.object(worker_a, "download", return_value=b"{}"),
+                patch.object(worker_a, "parse_notebook", return_value=FakeNB()),
+                patch.object(worker_a, "run_cells", return_value=2) as mock_run_cells,
+                patch.object(worker_a, "save_html", return_value=True) as mock_save_html,
+                patch.object(
+                    worker_a,
+                    "status",
+                    side_effect=lambda *a, **kw: status_calls.append((a, kw)),
+                ),
+            ):
+                worker_a.main()
+
+            expected_ipynb = str(run_a_dir / "train.executed.ipynb")
+            expected_html = str(run_a_dir / "train.executed.html")
+            self.assertEqual(mock_run_cells.call_args.args[1], expected_ipynb)
+            self.assertEqual(mock_save_html.call_args.args[1], expected_html)
+            ready_kw = status_calls[-1][1]
+            self.assertEqual(status_calls[-1][0][0], "ready")
+            self.assertEqual(ready_kw["outputs"]["outputs_dir"], str(run_a_dir))
+            self.assertEqual(ready_kw["outputs"]["executed_copy"], expected_ipynb)
+            self.assertEqual(ready_kw["outputs"]["html_copy"], expected_html)
+            fake_srv.serve_forever.assert_called_once()
+
+    def test_notebook_job_progress_coupled_heartbeat_and_idle_safety(self):
+        nb_worker = load_asset(
+            "plugins/notebook-job/worker.py",
+            env={"PLUGIN_RUN_ID": "run-hb-1"},
+        )
+        # Unconditional blind background heartbeat timer must be removed.
+        self.assertFalse(hasattr(nb_worker, "heartbeat_until"))
+
+        with tempfile.TemporaryDirectory() as td:
+            hb_path = Path(td) / "heartbeat"
+            run_outputs = Path(td) / "outputs" / "run-hb-1"
+            status_path = Path(td) / "status.json"
+            clock = [100.0]
+            utime_times = []
+
+            real_utime = os.utime
+
+            def spy_utime(path, times=None):
+                utime_times.append(clock[0])
+                return real_utime(path, times)
+
+            class FakeCell(dict):
+                def __init__(self, source):
+                    super().__init__(cell_type="code", source=source, metadata={})
+                    self.cell_type = "code"
+
+            class FakeNB:
+                def __init__(self):
+                    self.cells = [FakeCell("print('step 1')")]
+                    self.metadata = {}
+
+            captured_resources = {}
+
+            class FakeNotebookClient:
+                def __init__(self, nb, **kwargs):
+                    self.nb = nb
+                    self.kc = Mock(kernel_info=Mock(return_value="req-1"))
+                    captured_resources.update(kwargs.get("resources") or {})
+
+                def setup_kernel(self):
+                    class _Ctx:
+                        def __enter__(self_inner):
+                            clock[0] = 105.0
+                            return self
+
+                        def __exit__(self_inner, *_):
+                            return False
+
+                    return _Ctx()
+
+                def process_message(self, msg, cell, cell_index):
+                    return msg
+
+                def execute_cell(self, cell, cell_index):
+                    # Cell starts at t=105 (pre-cell touch already ran at t=105).
+                    # Emit iopub activity within 15s -> must be rate-limited (no touch).
+                    clock[0] = 106.0
+                    self.process_message(
+                        {"msg_type": "stream", "content": {"name": "stdout", "text": "a\n"}},
+                        cell,
+                        cell_index,
+                    )
+                    clock[0] = 115.0
+                    self.process_message(
+                        {"msg_type": "stream", "content": {"name": "stdout", "text": "b\n"}},
+                        cell,
+                        cell_index,
+                    )
+                    # At t=121 (16s since last touch at 105) -> MUST touch heartbeat.
+                    clock[0] = 121.0
+                    self.process_message(
+                        {"msg_type": "stream", "content": {"name": "stdout", "text": "c\n"}},
+                        cell,
+                        cell_index,
+                    )
+                    # At t=125 (4s since last touch at 121) -> rate-limited skip.
+                    clock[0] = 125.0
+                    self.process_message(
+                        {"msg_type": "stream", "content": {"name": "stdout", "text": "d\n"}},
+                        cell,
+                        cell_index,
+                    )
+                    # Silent deadlock / idle period (t=125 -> t=500 with NO iopub activity):
+                    # zero heartbeat touches occur while stalled!
+                    before_stall = len(utime_times)
+                    clock[0] = 500.0
+                    assert len(utime_times) == before_stall
+
+                def set_widgets_metadata(self):
+                    pass
+
+                def wait_for_reply(self, _):
+                    return {"content": {"language_info": {"name": "python"}}}
+
+            fake_nbclient = Mock(NotebookClient=FakeNotebookClient)
+            fake_exc = Mock(CellExecutionError=RuntimeError, DeadKernelError=RuntimeError)
+            fake_ksm = Mock(
+                KernelSpecManager=Mock(
+                    return_value=Mock(find_kernel_specs=Mock(return_value={"python3": "/k"}))
+                )
+            )
+            fake_nbformat = Mock(writes=Mock(return_value='{"cells": []}'))
+
+            with (
+                patch.object(nb_worker, "HEARTBEAT", str(hb_path)),
+                patch.object(nb_worker, "RUN_OUTPUTS", str(run_outputs)),
+                patch.object(nb_worker, "STATUS_FILE", str(status_path)),
+                patch.object(nb_worker.time, "monotonic", side_effect=lambda: clock[0]),
+                patch.object(nb_worker.os, "utime", side_effect=spy_utime),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "nbclient": fake_nbclient,
+                        "nbclient.exceptions": fake_exc,
+                        "jupyter_client": Mock(),
+                        "jupyter_client.kernelspec": fake_ksm,
+                        "nbformat": fake_nbformat,
+                    },
+                ),
+            ):
+                nb_worker._last_heartbeat[0] = None
+                total = nb_worker.run_cells(FakeNB(), str(run_outputs / "out.executed.ipynb"))
+
+            self.assertEqual(total, 1)
+            self.assertEqual(captured_resources, {"metadata": {"path": str(run_outputs)}})
+            self.assertTrue(hb_path.exists())
+            # Touches: kernel start (100), kernel ready (105), pre-cell (105),
+            # rate-limited iopub (121), post-cell checkpoint (500), final save (500).
+            # Crucially NO touches at 106, 115, 125, or during the silent stall.
+            self.assertEqual(utime_times, [100.0, 105.0, 105.0, 121.0, 500.0, 500.0])
+
+            # Download prefers read1(256 KiB) for partial chunks and refreshes heartbeat (>= 15s).
+            utime_times.clear()
+            nb_worker._last_heartbeat[0] = None
+            clock[0] = 600.0
+            read1_sizes = []
+            read1_seq = iter([b"p1", b"p2", b"p3", b""])
+
+            class FakeRead1Response:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+                def read1(self, size):
+                    read1_sizes.append(size)
+                    val = next(read1_seq)
+                    if val == b"p2":
+                        clock[0] = 605.0  # < 15s -> skipped
+                    elif val == b"p3":
+                        clock[0] = 620.0  # >= 15s -> touched
+                    return val
+
+                def read(self, _size):
+                    raise AssertionError("download must prefer read1 over read when available")
+
+            fake_opener = Mock(open=Mock(return_value=FakeRead1Response()))
+            with (
+                patch.object(nb_worker, "HEARTBEAT", str(hb_path)),
+                patch.object(nb_worker.time, "monotonic", side_effect=lambda: clock[0]),
+                patch.object(nb_worker.os, "utime", side_effect=spy_utime),
+                patch.object(nb_worker.urllib.request, "build_opener", return_value=fake_opener),
+            ):
+                payload = nb_worker.download("https://example.com/a.ipynb")
+            self.assertEqual(payload, b"p1p2p3")
+            self.assertEqual(read1_sizes, [256 * 1024] * 4)
+            self.assertEqual(utime_times, [600.0, 620.0])
+
+            # Fallback to read(65536) when response has no callable read1, keeping byte & heartbeat limits.
+            utime_times.clear()
+            nb_worker._last_heartbeat[0] = None
+            clock[0] = 700.0
+            read_sizes = []
+            chunk_seq = iter([b"part1", b"part2", b"part3", b""])
+
+            class FakeReadOnlyResponse:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+                def read(self, size):
+                    read_sizes.append(size)
+                    val = next(chunk_seq)
+                    if val == b"part2":
+                        clock[0] = 705.0  # < 15s -> skipped
+                    elif val == b"part3":
+                        clock[0] = 720.0  # >= 15s -> touched
+                    return val
+
+            fake_opener = Mock(open=Mock(return_value=FakeReadOnlyResponse()))
+            with (
+                patch.object(nb_worker, "HEARTBEAT", str(hb_path)),
+                patch.object(nb_worker.time, "monotonic", side_effect=lambda: clock[0]),
+                patch.object(nb_worker.os, "utime", side_effect=spy_utime),
+                patch.object(nb_worker.urllib.request, "build_opener", return_value=fake_opener),
+            ):
+                payload = nb_worker.download("https://example.com/b.ipynb")
+            self.assertEqual(payload, b"part1part2part3")
+            self.assertEqual(read_sizes, [65536] * 4)
+            self.assertEqual(utime_times, [700.0, 720.0])
+
+            # Byte limit is still enforced on read1 partial chunks.
+            class FakeHugeRead1Response:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+                def read1(self, _size):
+                    return b"x" * 16
+
+            with (
+                patch.object(nb_worker, "HEARTBEAT", str(hb_path)),
+                patch.object(nb_worker, "MAX_NOTEBOOK_BYTES", 20),
+                patch.object(
+                    nb_worker.urllib.request,
+                    "build_opener",
+                    return_value=Mock(open=Mock(return_value=FakeHugeRead1Response())),
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    nb_worker.download("https://example.com/huge.ipynb")
+
+            # /health GET and HEAD probes must NOT touch heartbeat.
+            utime_times.clear()
+            handler = nb_worker.ResultsHandler.__new__(nb_worker.ResultsHandler)
+            handler.path = "/health"
+            handler.send_response = Mock()
+            handler.send_header = Mock()
+            handler.end_headers = Mock()
+            handler.wfile = io.BytesIO()
+            with (
+                patch.object(nb_worker, "HEARTBEAT", str(hb_path)),
+                patch.object(nb_worker.os, "utime", side_effect=spy_utime),
+            ):
+                handler.do_GET()
+                handler.do_HEAD()
+            self.assertEqual(utime_times, [])
 
 
 if __name__ == "__main__":

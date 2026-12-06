@@ -90,6 +90,10 @@ impl ColabCoordinator {
         Self::with_host(data_dir, force_mock, Host::new())
     }
 
+    pub fn new_passive(data_dir: PathBuf, force_mock: Option<bool>) -> Arc<Self> {
+        Self::with_host_options(data_dir, force_mock, Host::new(), None, false)
+    }
+
     pub fn with_host(data_dir: PathBuf, force_mock: Option<bool>, host: Host) -> Arc<Self> {
         Self::with_history_dir(data_dir, force_mock, host, None)
     }
@@ -99,6 +103,16 @@ impl ColabCoordinator {
         force_mock: Option<bool>,
         host: Host,
         history_dir: Option<PathBuf>,
+    ) -> Arc<Self> {
+        Self::with_host_options(data_dir, force_mock, host, history_dir, true)
+    }
+
+    pub fn with_host_options(
+        data_dir: PathBuf,
+        force_mock: Option<bool>,
+        host: Host,
+        history_dir: Option<PathBuf>,
+        start_background: bool,
     ) -> Arc<Self> {
         crate::util::sweep_stale_temp_dirs();
         harden_existing_data_dirs(&data_dir);
@@ -246,16 +260,18 @@ impl ColabCoordinator {
         coord.restore_deploys();
         coord.restore_code_runs();
         coord.publish();
-        coord.schedule_active(false);
-        coord.guard_tick();
-        let weak = Arc::downgrade(&coord);
-        thread::spawn(move || {
-            while refresh_requests.recv().is_ok() {
-                let Some(coord) = weak.upgrade() else { break };
-                let force = coord.force_refresh.swap(false, Ordering::AcqRel);
-                coord.schedule_active(force);
-            }
-        });
+        if start_background {
+            coord.schedule_active(false);
+            coord.guard_tick();
+            let weak = Arc::downgrade(&coord);
+            thread::spawn(move || {
+                while refresh_requests.recv().is_ok() {
+                    let Some(coord) = weak.upgrade() else { break };
+                    let force = coord.force_refresh.swap(false, Ordering::AcqRel);
+                    coord.schedule_active(force);
+                }
+            });
+        }
         coord
     }
 

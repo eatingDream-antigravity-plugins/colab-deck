@@ -279,6 +279,8 @@ pub(crate) struct DeployRunMetadata {
     pub(crate) endpoints: Vec<PersistedRunEndpoint>,
     #[serde(default = "default_had_secrets")]
     pub(crate) had_secrets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) batch: Option<bool>,
 }
 
 impl LedgerData {
@@ -524,6 +526,7 @@ impl LedgerData {
                     started_at_secs: lease.registered_at_secs,
                     endpoints: Vec::new(),
                     had_secrets: false,
+                    batch: None,
                 });
             }
         }
@@ -1084,6 +1087,35 @@ mod tests {
             meta.had_secrets,
             "legacy persisted deploy metadata without had_secrets must default to true (CWE-532)"
         );
+        assert_eq!(
+            meta.batch, None,
+            "legacy persisted deploy metadata without batch must deserialize as None"
+        );
+        let serialized_legacy = serde_json::to_value(&meta).unwrap();
+        assert!(
+            serialized_legacy.get("batch").is_none(),
+            "batch: None should be omitted when serializing"
+        );
+
+        let explicit_false: DeployRunMetadata = serde_json::from_value(serde_json::json!({
+            "plugin_id": "notebook-job",
+            "session": "c-g4-test",
+            "created": false,
+            "started_at_secs": 1700000000_u64,
+            "batch": false
+        }))
+        .unwrap();
+        assert_eq!(explicit_false.batch, Some(false));
+
+        let explicit_true: DeployRunMetadata = serde_json::from_value(serde_json::json!({
+            "plugin_id": "notebook-job",
+            "session": "c-g4-test",
+            "created": false,
+            "started_at_secs": 1700000000_u64,
+            "batch": true
+        }))
+        .unwrap();
+        assert_eq!(explicit_true.batch, Some(true));
     }
 
     #[test]
