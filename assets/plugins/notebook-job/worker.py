@@ -215,8 +215,10 @@ def download(url):
     total = 0
     touch_heartbeat()
     with urllib.request.build_opener(Redirects(HF_TOKEN)).open(req, timeout=60) as r:
+        read1 = getattr(r, "read1", None)
+        read_chunk = (lambda: read1(256 * 1024)) if callable(read1) else (lambda: r.read(65536))
         while True:
-            chunk = r.read(256 * 1024)
+            chunk = read_chunk()
             if not chunk:
                 break
             total += len(chunk)

@@ -143,12 +143,13 @@ impl ColabCoordinator {
                                 local_url: None,
                             })
                             .collect();
-                        let batch = meta.batch
-                            || state
+                        let batch = meta.batch.unwrap_or_else(|| {
+                            state
                                 .plugins
                                 .iter()
                                 .find(|p| p.manifest.id == meta.plugin_id)
-                                .is_some_and(|p| p.manifest.run.batch);
+                                .is_some_and(|p| p.manifest.run.batch)
+                        });
                         Some(ManagedRun {
                             context,
                             info: PluginRunInfo {
@@ -871,11 +872,119 @@ impl ColabCoordinator {
                             })
                             .collect(),
                         had_secrets,
-                        batch,
+                        batch: Some(batch),
                     }),
                 },
             );
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::Host;
+    use crate::util::PrivateDir;
+
+    #[test]
+    fn restore_deploys_respects_authoritative_batch_and_falls_back_for_legacy_none() {
+        let root = PrivateDir::new(&std::env::temp_dir(), "restore-batch-option").unwrap();
+        let coord =
+            ColabCoordinator::with_host(root.path().to_owned(), Some(false), Host::denied());
+        let ctx = coord.active_context().unwrap();
+
+        // Confirm bundled manifests: notebook-job has batch = true, llama-cpp has batch = false.
+        let plugins = coord.list_plugins();
+        assert!(
+            plugins
+                .iter()
+                .find(|p| p.manifest.id == "notebook-job")
+                .expect("bundled notebook-job")
+                .manifest
+                .run
+                .batch
+        );
+        assert!(
+            !plugins
+                .iter()
+                .find(|p| p.manifest.id == "llama-cpp")
+                .expect("bundled llama-cpp")
+                .manifest
+                .run
+                .batch
+        );
+
+        let now = now_secs();
+        coord
+            .update_ledger(ctx.key.mode, |ledger| {
+                let mut insert_lease =
+                    |endpoint: &str, run_id: &str, plugin_id: &str, batch: Option<bool>| {
+                        let generation = ledger.next_generation();
+                        ledger
+                            .deployments
+                            .entry(endpoint.to_owned())
+                            .or_default()
+                            .runs
+                            .insert(
+                                run_id.to_owned(),
+                                DeployRunLease {
+                                    account_id: ctx.key.id.clone(),
+                                    ports: BTreeSet::new(),
+                                    generation,
+                                    registered_at_secs: now,
+                                    metadata: Some(DeployRunMetadata {
+                                        session: "c-t4-restore".into(),
+                                        plugin_id: plugin_id.into(),
+                                        created: false,
+                                        started_at_secs: now,
+                                        endpoints: Vec::new(),
+                                        had_secrets: false,
+                                        batch,
+                                    }),
+                                },
+                            );
+                    };
+                // Persisted Some(false) must stay false even though notebook-job manifest is batch = true.
+                insert_lease(
+                    "ep-explicit-false",
+                    "run-explicit-false",
+                    "notebook-job",
+                    Some(false),
+                );
+                // Persisted None (legacy metadata) must fall back to the installed manifest (batch = true).
+                insert_lease("ep-legacy-none", "run-legacy-none", "notebook-job", None);
+                // Persisted Some(true) must stay true even though llama-cpp manifest is batch = false.
+                insert_lease(
+                    "ep-explicit-true",
+                    "run-explicit-true",
+                    "llama-cpp",
+                    Some(true),
+                );
+                // Persisted None for non-batch manifest falls back to false.
+                insert_lease("ep-legacy-service", "run-legacy-service", "llama-cpp", None);
+                Ok(())
+            })
+            .unwrap();
+        coord.shutdown();
+
+        let restarted =
+            ColabCoordinator::with_host(root.path().to_owned(), Some(false), Host::denied());
+        let batch_for = |run_id: &str| {
+            restarted
+                .state
+                .lock()
+                .unwrap()
+                .runs
+                .iter()
+                .find(|r| r.info.run_id == run_id)
+                .map(|r| r.batch)
+                .unwrap_or_else(|| panic!("missing restored run {run_id}"))
+        };
+        assert!(!batch_for("run-explicit-false"));
+        assert!(batch_for("run-legacy-none"));
+        assert!(batch_for("run-explicit-true"));
+        assert!(!batch_for("run-legacy-service"));
+        restarted.shutdown();
     }
 }

@@ -18,22 +18,20 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const SERVICE_STARTUP_TIMEOUT_SECS: u64 = 3600;
-const BATCH_MAX_POLL_TIMEOUT_SECS: u64 = 86_400;
+const BATCH_UNLIMITED_POLL_TIMEOUT_SECS: u64 = 86_400;
 const BATCH_POLL_BUFFER_SECS: u64 = 300;
 
 /// Compute the poll deadline for a plugin run:
 /// - Non-batch services keep a fixed 1h startup timeout.
-/// - Batch jobs coordinate with the active runtime's `max_runtime_secs` (+ 5m buffer),
-///   falling back to a 24h safety cap when unlimited or untracked.
+/// - Batch jobs coordinate with the active runtime's finite `max_runtime_secs` (+ 5m buffer),
+///   falling back to a 24h safety cap only when unlimited or untracked.
 pub(super) fn batch_poll_timeout(batch: bool, max_runtime_secs: Option<u64>) -> Duration {
     if !batch {
         return Duration::from_secs(SERVICE_STARTUP_TIMEOUT_SECS);
     }
     let secs = match max_runtime_secs.filter(|&s| s > 0) {
-        Some(limit) => limit
-            .min(BATCH_MAX_POLL_TIMEOUT_SECS)
-            .saturating_add(BATCH_POLL_BUFFER_SECS),
-        None => BATCH_MAX_POLL_TIMEOUT_SECS,
+        Some(limit) => limit.saturating_add(BATCH_POLL_BUFFER_SECS),
+        None => BATCH_UNLIMITED_POLL_TIMEOUT_SECS,
     };
     Duration::from_secs(secs)
 }
@@ -766,10 +764,16 @@ mod tests {
             Duration::from_secs(2100)
         );
 
-        // Extremely large runtime limits are safely clamped without overflow.
+        // Finite limits exceeding 24h are NOT truncated to the 24h unlimited fallback.
+        assert_eq!(
+            batch_poll_timeout(true, Some(100_000)),
+            Duration::from_secs(100_300)
+        );
+
+        // Extremely large runtime limits saturate cleanly without overflow.
         assert_eq!(
             batch_poll_timeout(true, Some(u64::MAX)),
-            Duration::from_secs(86_700)
+            Duration::from_secs(u64::MAX)
         );
     }
 

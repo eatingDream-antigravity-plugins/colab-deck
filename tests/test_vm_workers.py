@@ -781,23 +781,33 @@ class WorkerSafety(unittest.TestCase):
             # Crucially NO touches at 106, 115, 125, or during the silent stall.
             self.assertEqual(utime_times, [100.0, 105.0, 105.0, 121.0, 500.0, 500.0])
 
-            # Download chunks touch heartbeat (rate-limited >= 15s).
+            # Download prefers read1(256 KiB) for partial chunks and refreshes heartbeat (>= 15s).
             utime_times.clear()
             nb_worker._last_heartbeat[0] = None
             clock[0] = 600.0
-            chunk_seq = iter([b"part1", b"part2", b"part3", b""])
+            read1_sizes = []
+            read1_seq = iter([b"p1", b"p2", b"p3", b""])
 
-            def fake_read(_size):
-                val = next(chunk_seq)
-                if val == b"part2":
-                    clock[0] = 605.0  # < 15s -> skipped
-                elif val == b"part3":
-                    clock[0] = 620.0  # >= 15s -> touched
-                return val
+            class FakeRead1Response:
+                def __enter__(self):
+                    return self
 
-            fake_resp = MagicMock()
-            fake_resp.__enter__.return_value.read.side_effect = fake_read
-            fake_opener = Mock(open=Mock(return_value=fake_resp))
+                def __exit__(self, *_):
+                    return False
+
+                def read1(self, size):
+                    read1_sizes.append(size)
+                    val = next(read1_seq)
+                    if val == b"p2":
+                        clock[0] = 605.0  # < 15s -> skipped
+                    elif val == b"p3":
+                        clock[0] = 620.0  # >= 15s -> touched
+                    return val
+
+                def read(self, _size):
+                    raise AssertionError("download must prefer read1 over read when available")
+
+            fake_opener = Mock(open=Mock(return_value=FakeRead1Response()))
             with (
                 patch.object(nb_worker, "HEARTBEAT", str(hb_path)),
                 patch.object(nb_worker.time, "monotonic", side_effect=lambda: clock[0]),
@@ -805,8 +815,67 @@ class WorkerSafety(unittest.TestCase):
                 patch.object(nb_worker.urllib.request, "build_opener", return_value=fake_opener),
             ):
                 payload = nb_worker.download("https://example.com/a.ipynb")
-            self.assertEqual(payload, b"part1part2part3")
+            self.assertEqual(payload, b"p1p2p3")
+            self.assertEqual(read1_sizes, [256 * 1024] * 4)
             self.assertEqual(utime_times, [600.0, 620.0])
+
+            # Fallback to read(65536) when response has no callable read1, keeping byte & heartbeat limits.
+            utime_times.clear()
+            nb_worker._last_heartbeat[0] = None
+            clock[0] = 700.0
+            read_sizes = []
+            chunk_seq = iter([b"part1", b"part2", b"part3", b""])
+
+            class FakeReadOnlyResponse:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+                def read(self, size):
+                    read_sizes.append(size)
+                    val = next(chunk_seq)
+                    if val == b"part2":
+                        clock[0] = 705.0  # < 15s -> skipped
+                    elif val == b"part3":
+                        clock[0] = 720.0  # >= 15s -> touched
+                    return val
+
+            fake_opener = Mock(open=Mock(return_value=FakeReadOnlyResponse()))
+            with (
+                patch.object(nb_worker, "HEARTBEAT", str(hb_path)),
+                patch.object(nb_worker.time, "monotonic", side_effect=lambda: clock[0]),
+                patch.object(nb_worker.os, "utime", side_effect=spy_utime),
+                patch.object(nb_worker.urllib.request, "build_opener", return_value=fake_opener),
+            ):
+                payload = nb_worker.download("https://example.com/b.ipynb")
+            self.assertEqual(payload, b"part1part2part3")
+            self.assertEqual(read_sizes, [65536] * 4)
+            self.assertEqual(utime_times, [700.0, 720.0])
+
+            # Byte limit is still enforced on read1 partial chunks.
+            class FakeHugeRead1Response:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+                def read1(self, _size):
+                    return b"x" * 16
+
+            with (
+                patch.object(nb_worker, "HEARTBEAT", str(hb_path)),
+                patch.object(nb_worker, "MAX_NOTEBOOK_BYTES", 20),
+                patch.object(
+                    nb_worker.urllib.request,
+                    "build_opener",
+                    return_value=Mock(open=Mock(return_value=FakeHugeRead1Response())),
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    nb_worker.download("https://example.com/huge.ipynb")
 
             # /health GET and HEAD probes must NOT touch heartbeat.
             utime_times.clear()
