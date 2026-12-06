@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.5](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.4.4...v0.4.5) (2026-12-06)
+
+
+### Bug Fixes
+
+* **cli:** accept cached colab update hints and 0.8.1 notices in sessions parser ([#57](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/57)) ([a67f259](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/a67f259a2a9ad436030fdfeaa8cba49cffaaab85))
+
 ## [0.4.4](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.4.3...v0.4.4) (2026-12-04)
 
 
