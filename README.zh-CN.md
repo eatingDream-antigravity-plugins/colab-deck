@@ -32,10 +32,10 @@
 ## 为什么选择 Colab Deck
 
 - **再也不怕忘关 GPU 烧算力**：虚拟机端独立看门狗（硬截止时间 + 空闲自动停机，合盖离线依然生效）搭配主机端花费上限与余额底线守卫，并支持一键清理在浏览器中启动的外部实例。
-- **精准抽卡显存与多账号隔离**：按需申请 CPU/GPU/TPU，支持 `min_vram_mib` 自动重试（例如确保拿到 80 GB A100），同时支持 ADC 与多账号 OAuth2 实时余额及燃烧速率监控。
-- **安全独占的本地 SSH 端口转发**：将远端服务直接映射到 `127.0.0.1`，不改写 `~/.ssh/config`，禁止占用 VM 保留端口 `8080`，拒绝盲目重连导致静默新开计费实例。
-- **一键部署 GGUF 推理服务**：在面板内直接搜索 Hugging Face GGUF 模型、提前估算各卡显存量化适配度，一键在 Colab GPU 上拉起 `llama.cpp` 并转发本地 `/v1` 接口与实时日志。
-- **零计费演示模式**：随时用 `colab-mcp serve --mock` 在本地零花费完整体验所有交互流程。
+- **精准抽卡显存、容量等待与多账号总览**：按需申请 CPU/GPU/TPU，支持 `min_vram_mib` 自动重试（例如确保拿到 80 GB A100）、GPU 缺货（`HTTP 503`）自动排队等待、被动识别 GCP 机房区域与国家/地区、按显存规格区分实测/公布费率，以及 ADC/OAuth2 多账号只读汇总视图与跨账号一键停机。
+- **安全独占的本地 SSH 转发与后台代码执行**：将远端服务严格映射到 `127.0.0.1`，不改写 `~/.ssh/config`，禁止占用 VM 保留端口 `8080`，拒绝盲目重连；并支持在 `/content` 后台运行 Python/Bash 代码、增量流式查看输出与一键中断。
+- **内置 VM 插件与显式授权 Drive 挂载**：在面板内直接搜索 Hugging Face GGUF 模型并估算显存适配度，内置 `llama-cpp`（支持视觉 `mmproj`、MTP、版本标签、GGUF 头 KV 精准估算与 `extra_args`）与 `notebook-job`（无头运行 `.ipynb`、实时输出单元格日志并通过本地端口浏览/下载结果）。需要 Google Drive 的插件必须经用户显式授权后才挂载；支持插件热重载、启用/禁用与置顶到总览。
+- **可脚本化 CLI 与零计费演示模式**：支持通过 `colab-mcp ctl`（先预览后 `--yes` 执行）进行终端自动化，或随时用 `colab-mcp serve --mock` 在本地零花费完整体验所有交互流程。
 
 ## 快速开始
 
@@ -86,6 +86,6 @@ npx skills add eatingDream-antigravity-plugins/colab-deck
 
 ## 致谢与许可证
 
-本项目受 [scarletkc/colab-playground](https://github.com/scarletkc/colab-playground)（`Copyright (c) 2026 ScarletKc`，MIT 协议）启发并复用了其部分 VM 看门狗与插件清单设计。完整署名与许可证原文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目参考并借鉴了 [scarletkc/colab-playground](https://github.com/scarletkc/colab-playground)（`Copyright (c) 2026 ScarletKc`，MIT 协议）的设计与组件。完整署名与许可证原文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 基于 [MIT License](LICENSE) 开源。

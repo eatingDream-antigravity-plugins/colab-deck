@@ -5,12 +5,14 @@ use super::coordinator::{
     ManagedRun, PanelSnapshot, Reservation, StopRequest,
 };
 use super::provision_ops::format_prov_event;
+use crate::drive::{connect_drive, DriveStep};
 use crate::error::{Error, ErrorKind, Result};
-use crate::plugins::{cancel_vm_run, launch_detached, poll_vm_run, InstalledPlugin};
+use crate::plugins::{cancel_vm_run, launch_detached, poll_vm_run_with_policy, InstalledPlugin};
 use crate::provision::{ProvisionEvent, ProvisionSpec};
 use crate::sessions::StopReason;
 use crate::settings::{BackendMode, Defaults};
 use crate::tunnel::{TunnelInfo, TunnelSpec, TunnelState};
+use crate::util::now_secs;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,7 +26,7 @@ impl ColabCoordinator {
         spec: ProvisionSpec,
         defaults: Defaults,
         reservation: Option<Reservation>,
-        env: Vec<(String, String)>,
+        mut env: Vec<(String, String)>,
         secrets: &[String],
     ) -> Result<()> {
         let ctx = &run.context;
@@ -59,7 +61,7 @@ impl ColabCoordinator {
             self.with_endpoint(&ctx.key, &endpoint, || {
                 cancel.check()?;
                 let pin = self.pin_named_state(ctx, name, &endpoint)?.map(Arc::new);
-                self.register_deploy(ctx, &run.info, &endpoint, true)?;
+                self.register_deploy(ctx, &run.info, &endpoint, true, run.had_secrets)?;
                 run.pinned = pin.clone();
                 self.update_run(rid, |r| r.pinned = pin);
                 Ok(())
@@ -70,83 +72,224 @@ impl ColabCoordinator {
             .info
             .endpoint
             .as_deref()
-            .ok_or_else(allocation_stopped)?;
+            .ok_or_else(allocation_stopped)?
+            .to_owned();
         cancel.check()?;
+        if plugin.manifest.needs_drive() {
+            let cred_env = if backend.is_mock() {
+                Vec::new()
+            } else {
+                self.real_backend
+                    .verified_env(account, ctx.auth, cancel)?
+                    .env()
+            };
+            let drive_state_file = run
+                .pinned
+                .as_ref()
+                .map(|p| p.path().join("sessions.json"))
+                .unwrap_or_else(|| ctx.state_file.clone());
+            let record_drive = || {
+                let ts = now_secs();
+                let _ = self.update_ledger(ctx.key.mode, |ledger| {
+                    if let Some(row) = ledger.target_mut(account, name, Some(&endpoint)) {
+                        row.drive_connected_at.get_or_insert(ts);
+                    }
+                    Ok(())
+                });
+            };
+            let on_step = |step: DriveStep| {
+                let (msg, consent_url) = match &step {
+                    DriveStep::Connecting => ("Connecting Google Drive…".into(), None),
+                    DriveStep::Consent { url } => (
+                        "Open the Google Drive consent link, approve access, then click Confirm."
+                            .into(),
+                        Some(url.clone()),
+                    ),
+                    DriveStep::Missed => (
+                        "Colab did not receive Drive consent yet; requesting a new consent link…"
+                            .into(),
+                        None,
+                    ),
+                    DriveStep::Connected { folder } => {
+                        (format!("Google Drive mounted at {folder}"), None)
+                    }
+                };
+                self.update_running_run(rid, |r| {
+                    r.info.stage = Some("drive".into());
+                    r.info.message = msg;
+                    r.info.drive_step = Some(step.clone());
+                    r.info.drive_consent_url = consent_url;
+                });
+            };
+            let folder = connect_drive(
+                &self.host,
+                backend,
+                account,
+                ctx.auth,
+                &drive_state_file,
+                name,
+                &cred_env,
+                &self.drive_consents,
+                &on_step,
+                &record_drive,
+                cancel,
+            )?;
+            record_drive();
+            env.push(("PLUGIN_DRIVE_DIR".into(), folder));
+        }
         if backend.is_mock() {
-            for (stage, progress) in [
-                ("detect", 0.2),
-                ("plan", 0.4),
-                ("download", 0.65),
-                ("server", 0.85),
-                ("warmup", 1.0),
-            ] {
+            let stages: &[(&str, f64)] = if plugin.manifest.id == "notebook-job" {
+                &[("fetch", 0.25), ("run", 0.65), ("results", 1.0)]
+            } else {
+                &[
+                    ("detect", 0.2),
+                    ("plan", 0.4),
+                    ("download", 0.65),
+                    ("server", 0.85),
+                    ("warmup", 1.0),
+                ]
+            };
+            for &(stage, progress) in stages {
                 cancel.check()?;
                 self.update_running_run(rid, |r| {
                     r.info.stage = Some(stage.into());
                     r.info.progress = Some(progress);
                     r.info.message = format!("Demo deployment: {stage}");
                 });
-                thread::sleep(Duration::from_millis(120));
+                thread::sleep(Duration::from_millis(90));
             }
         } else {
-            let pinned = &run
+            let pinned = run
                 .pinned
                 .as_ref()
                 .ok_or_else(allocation_stopped)?
                 .path()
                 .join("sessions.json");
-            self.with_endpoint(&ctx.key, endpoint, || {
+            self.with_endpoint(&ctx.key, &endpoint, || {
                 cancel.check()?;
-                self.require_deploy_lease(ctx.key.mode, endpoint, rid)?;
+                self.require_deploy_lease(ctx.key.mode, &endpoint, rid)?;
                 launch_detached(
-                    backend, account, ctx.auth, pinned, name, plugin, rid, env, secrets, cancel,
+                    backend, account, ctx.auth, &pinned, name, plugin, rid, env, secrets, cancel,
                 )
             })?;
-            let mut failures = 0;
-            let deadline = Instant::now() + Duration::from_secs(3600);
-            loop {
-                wait_for(cancel, Duration::from_secs(3))?;
-                if Instant::now() >= deadline {
-                    return Err(Error::new(
-                        ErrorKind::ExecTimeout,
-                        "plugin deployment timed out",
-                    ));
+            self.poll_deploy_until_ready(run, &pinned, secrets, false)?;
+        }
+        self.finalize_deploy_endpoints(run, &endpoint)
+    }
+
+    pub(super) fn follow_recovered_deploy(self: &Arc<Self>, run: &mut ManagedRun) {
+        let Some(endpoint) = run.info.endpoint.clone() else {
+            return;
+        };
+        let Some(pin) = run.pinned.clone() else {
+            return;
+        };
+        let pinned = pin.path().join("sessions.json");
+        let rid = run.info.run_id.clone();
+        let result = self
+            .poll_deploy_until_ready(run, &pinned, &[], run.had_secrets)
+            .and_then(|_| self.finalize_deploy_endpoints(run, &endpoint));
+        if let Err(error) = result {
+            let cancelled = run.cancel.is_cancelled();
+            let cleanup = if cancelled {
+                self.cleanup_run(run, false)
+            } else {
+                self.release_deploy_lease(run.context.key.mode, &endpoint, &rid)
+            };
+            self.update_run(&rid, |entry| {
+                entry.worker_active = false;
+                if entry.info.state == "stopped" {
+                    return;
                 }
-                cancel.check()?;
-                let reply = poll_vm_run(
-                    backend, account, ctx.auth, pinned, name, rid, secrets, cancel,
-                );
-                let status = match reply {
-                    Ok(reply) => {
-                        failures = 0;
-                        reply
-                    }
-                    Err(_) if failures < 2 => {
-                        failures += 1;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-                self.update_running_run(rid, |r| {
-                    r.info.stage = status.stage;
-                    r.info.progress = status.progress;
-                    r.info.message = status.message.clone();
-                    r.info.outputs = status.outputs;
-                    r.info.log_tail = status.log_tail;
-                });
-                match status.state.as_str() {
-                    "ready" => break,
-                    "failed" => return Err(Error::new(ErrorKind::Other, status.message)),
-                    "running" => {}
-                    _ => {
-                        return Err(Error::new(
-                            ErrorKind::Parse,
-                            "unrecognized plugin run state",
-                        ))
-                    }
+                entry.info.state = if cleanup.is_err() {
+                    "cancel_failed"
+                } else if cancelled {
+                    "cancelled"
+                } else {
+                    "failed"
+                }
+                .into();
+                entry.info.message = error.message;
+                if entry.info.state != "cancel_failed" {
+                    entry.pinned = None;
+                }
+            });
+        }
+    }
+
+    fn poll_deploy_until_ready(
+        &self,
+        run: &ManagedRun,
+        pinned: &std::path::Path,
+        secrets: &[String],
+        withhold_unscrubbed: bool,
+    ) -> Result<()> {
+        let ctx = &run.context;
+        let cancel = &run.cancel;
+        let backend = ctx.backend.as_ref();
+        let account = &ctx.key.id;
+        let name = &run.info.session;
+        let rid = &run.info.run_id;
+        let mut failures = 0;
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        loop {
+            wait_for(cancel, Duration::from_secs(3))?;
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    ErrorKind::ExecTimeout,
+                    "plugin deployment timed out",
+                ));
+            }
+            cancel.check()?;
+            let reply = poll_vm_run_with_policy(
+                backend,
+                account,
+                ctx.auth,
+                pinned,
+                name,
+                rid,
+                secrets,
+                withhold_unscrubbed,
+                cancel,
+            );
+            let status = match reply {
+                Ok(reply) => {
+                    failures = 0;
+                    reply
+                }
+                Err(_) if failures < 2 => {
+                    failures += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            self.update_running_run(rid, |r| {
+                r.info.stage = status.stage;
+                r.info.progress = status.progress;
+                r.info.message = status.message.clone();
+                r.info.outputs = status.outputs;
+                r.info.log_tail = status.log_tail;
+            });
+            match status.state.as_str() {
+                "ready" => return Ok(()),
+                "failed" => return Err(Error::new(ErrorKind::Other, status.message)),
+                "running" => {}
+                _ => {
+                    return Err(Error::new(
+                        ErrorKind::Parse,
+                        "unrecognized plugin run state",
+                    ))
                 }
             }
         }
+    }
+
+    fn finalize_deploy_endpoints(&self, run: &mut ManagedRun, endpoint: &str) -> Result<()> {
+        let ctx = &run.context;
+        let cancel = &run.cancel;
+        let account = &ctx.key.id;
+        let name = &run.info.session;
+        let rid = &run.info.run_id;
         cancel.check()?;
         if !run.info.endpoints.is_empty() {
             self.update_running_run(rid, |r| {

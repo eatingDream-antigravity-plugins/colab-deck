@@ -332,6 +332,106 @@ class WorkerSafety(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     worker.archive_files(big_tar, dest_big)
 
+    def test_llama_cpp_extra_args_mmproj_gguf_metadata_and_tags(self):
+        worker = load_asset("plugins/llama-cpp/worker.py")
+        # Valid extra_args pass through
+        self.assertEqual(
+            worker.parse_extra_args("--flash-attn --threads 4"),
+            ["--flash-attn", "--threads", "4"],
+        )
+        # Disallowed server binding / auth overrides fail closed
+        for bad in ["--host 0.0.0.0", "--port=9000", "--api-key secret", "--api-key-file /etc/passwd", "--ssl-key-file /tmp/k"]:
+            with self.assertRaises(RuntimeError, msg=f"expected rejection for {bad}"):
+                worker.parse_extra_args(bad)
+
+        # pick_mmproj selects matching precision or explicit filename
+        mm = [
+            ("mmproj-F16.gguf", 500_000_000),
+            ("mmproj-BF16.gguf", 480_000_000),
+            ("mmproj-Q8_0.gguf", 260_000_000),
+        ]
+        self.assertEqual(worker.pick_mmproj(mm, "auto")[0], "mmproj-F16.gguf")
+        self.assertEqual(worker.pick_mmproj(mm, "Q8_0")[0], "mmproj-Q8_0.gguf")
+        self.assertIsNone(worker.pick_mmproj(mm, "none"))
+
+        # Synthetic GGUF v3 header metadata parsing + kv_params calculation
+        import struct
+        def pack_str(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+
+        buf = bytearray(b"GGUF")
+        buf += struct.pack("<IQQ", 3, 0, 5)  # version=3, tensors=0, kv_count=5
+        kvs = [
+            ("general.architecture", 8, pack_str("qwen3")),
+            ("qwen3.block_count", 4, struct.pack("<I", 32)),
+            ("qwen3.attention.head_count_kv", 4, struct.pack("<I", 8)),
+            ("qwen3.attention.key_length", 4, struct.pack("<I", 128)),
+            ("qwen3.context_length", 4, struct.pack("<I", 32768)),
+        ]
+        for k, vtype, raw in kvs:
+            buf += pack_str(k) + struct.pack("<I", vtype) + raw
+        meta = worker.parse_gguf_metadata(bytes(buf))
+        self.assertEqual(meta["general.architecture"], "qwen3")
+        self.assertEqual(meta["qwen3.block_count"], 32)
+        kv_bpt, ctx_limit, mtp_layers = worker.kv_params(meta)
+        self.assertEqual(ctx_limit, 32768)
+        self.assertEqual(mtp_layers, 0)
+        # 32 layers * 8 kv_heads * (128 + 128) * 2 bytes (f16) = 131072 bytes/token
+        self.assertEqual(kv_bpt, 32 * 8 * 256 * 2)
+
+        # resolve_llama_tags rejects bad tags and falls back for pinned
+        with self.assertRaises((ValueError, RuntimeError)):
+            worker.resolve_llama_tags("../bad")
+        self.assertEqual(worker.resolve_llama_tags("b9999")[0], "b9999")
+
+    def test_notebook_job_url_rewrite_params_and_redaction(self):
+        nb_worker = load_asset("plugins/notebook-job/worker.py")
+        # GitHub blob -> raw.githubusercontent.com
+        self.assertEqual(
+            nb_worker.notebook_url("https://github.com/org/repo/blob/main/dir/exp.ipynb"),
+            "https://raw.githubusercontent.com/org/repo/main/dir/exp.ipynb",
+        )
+        # Colab GitHub link -> raw.githubusercontent.com
+        self.assertEqual(
+            nb_worker.notebook_url("https://colab.research.google.com/github/org/repo/blob/main/a.ipynb"),
+            "https://raw.githubusercontent.com/org/repo/main/a.ipynb",
+        )
+        # Hugging Face blob -> resolve
+        self.assertEqual(
+            nb_worker.notebook_url("https://huggingface.co/org/ds/blob/main/demo.ipynb"),
+            "https://huggingface.co/org/ds/resolve/main/demo.ipynb",
+        )
+        # Non-HTTPS rejected
+        with self.assertRaises(ValueError):
+            nb_worker.notebook_url("http://example.com/a.ipynb")
+        with self.assertRaises(ValueError):
+            nb_worker.notebook_url("file:///etc/passwd")
+
+        # Parameters JSON validation
+        self.assertEqual(nb_worker.parse_parameters('{"lr": 0.01, "epochs": 3}'), {"lr": 0.01, "epochs": 3})
+        with self.assertRaises(ValueError):
+            nb_worker.parse_parameters("[1, 2, 3]")
+        with self.assertRaises(ValueError):
+            nb_worker.parse_parameters('{"bad-ident": 1}')
+
+        # Parameter injection updates # @param form fields and appends remaining params
+        cells = [
+            {
+                "cell_type": "code",
+                "metadata": {"tags": ["parameters"]},
+                "source": "lr = 0.1 # @param {type:\"number\"}\n",
+            }
+        ]
+        nb_worker.set_parameters(cells, {"lr": 0.005, "seed": 42}, lambda src: {"cell_type": "code", "metadata": {}, "source": src})
+        combined = "".join(c["source"] if isinstance(c["source"], str) else "".join(c["source"]) for c in cells)
+        self.assertIn("lr = 0.005", combined)
+        self.assertIn("seed = 42", combined)
+
+        # Secret redaction
+        with patch.object(nb_worker, "SECRETS", ["top-secret-token-xyz"]):
+            self.assertEqual(nb_worker.redact("got top-secret-token-xyz here"), "got *** here")
+
 
 if __name__ == "__main__":
     unittest.main()

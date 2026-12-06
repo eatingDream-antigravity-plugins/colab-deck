@@ -18,7 +18,7 @@ colab-mcp serve [--data-dir <DIR>] [--panel-html <PATH>] [--mock|--real]
 | `COLAB_MCP_BACKEND` | Saved backend mode | Accepts `mock` or `real`. The CLI flag takes precedence. |
 | `COLAB_MCP_COLAB_BIN` | Standard PATH discovery | Trusted startup override for the `colab` binary path (basename must be `colab` or `colab.exe`). Never writable via MCP tools. |
 
-The `doctor` subcommand prints an environment check. The `status` subcommand prints a status snapshot. Both accept `--data-dir`, `--mock` and `--real`.
+The `doctor` subcommand prints an environment check. The `status` subcommand prints a status snapshot. The `ctl` subcommand provides direct scriptable control (`status`, `sessions`, `doctor`, `plugins [--reload]`, `start`, `stop`, `exec`, `deploy`, `confirm-drive`, `extend`). All accept `--data-dir`, `--mock` and `--real`. Mutating `ctl` commands default to a non-mutating JSON preview (hardware, burn-rate tiers, target runtime/account, and Drive warnings) and require `--yes` to execute; `ctl extend` enforces `extension_not_due` unless `--force` is passed.
 
 For the default ADC account, set `GOOGLE_APPLICATION_CREDENTIALS`, use the gcloud ADC store, or supply `accounts/<id>/credentials.json` under the data directory. Other accounts use that account's credentials file. Use a self-contained ADC file. Impersonated service accounts can use inline authorized-user or service-account credentials. Profiles marked `oauth2` require an account-specific authorized-user file. Colab CLI's shared OS keyring cannot pin an identity across commands. The server verifies the email with `colab whoami` and checks it against the account profile and saved binding. When leaving an OAuth2 profile, release its active runtimes first.
 
@@ -43,7 +43,7 @@ Tool arguments are JSON objects. The schemas reject undeclared fields. Parameter
 | `colab_status` | `{ force?: bool }`. Returns balance, burn rate, estimated time to zero, runtimes, tunnels and deployments. `force: true` waits for a fresh sample or reports the refresh error. |
 | `colab_session_action` | Requires `action`. See session actions below. |
 | `colab_tunnel_action` | Requires `action`. `open` takes `session`, `local_port?` (1024–65535, default 8000), `remote_port?` (1–65535 excluding 8080, default local port), and `health_path?` (string or null). `close` and `dismiss` take integer `tunnel_id`. `dismiss` removes a stopped or failed tunnel entry and returns `dismissed`. `list` takes no other arguments. |
-| `colab_deploy_action` | Requires `action`. `deploy` takes `plugin_id?`, `session?` (string or null), `accelerator?`, `inputs?` (object), and `stop_on_failure?` (boolean or null). `cancel` takes `run_id`. `search_hf` takes `query`. `inspect_hf` takes `repo` and `accelerator?`. |
+| `colab_deploy_action` | Requires `action`. `deploy` takes `plugin_id?` (`llama-cpp`, `notebook-job`, or installed custom ID), `session?` (string or null), `accelerator?`, `inputs?` (object), `stop_on_failure?` (boolean or null), and `preview?` (boolean). `cancel` takes `run_id`. `confirm_drive` takes `session` to confirm explicit user consent for a Drive-needing plugin. `search_hf` takes `query`. `inspect_hf` takes `repo` and `accelerator?`. |
 
 Public snapshots omit account email fields. The panel can read emails through the app-only tools. Paths under the user's home directory display with `~`.
 
@@ -51,10 +51,13 @@ Public snapshots omit account email fields. The panel can read emails through th
 
 | `action` | Arguments |
 | :--- | :--- |
-| `provision` | `name?` (string or null), `accelerator?`, `high_mem?` (bool), `min_vram_mib?` (integer or null), `max_attempts?` (integer 1–8), `max_runtime_secs?`, `idle_timeout_secs?`, `max_spend_cu?`, `min_balance_cu?`. |
+| `provision` | `name?` (string or null), `accelerator?`, `high_mem?` (bool; valid only on `NONE`, `T4`, `A100`), `min_vram_mib?` (integer or null), `max_attempts?` (integer 1–8), `wait_for_capacity_secs?` (integer 0–14400; queues on HTTP 503 without spending attempts), `max_runtime_secs?`, `idle_timeout_secs?`, `max_spend_cu?`, `min_balance_cu?`, `preview?` (boolean). |
 | `cancel_provision` | `job_id`. |
-| `stop`, `restart_kernel`, `url` | `session` or its alias `name`. |
-| `reap_orphan` | `endpoint` for a `[?]` runtime. Optionally include `session` or `name` when checking a stale name. |
+| `stop`, `restart_kernel`, `url` | `session` or its alias `name`. `stop` also accepts `cross_account?: bool` (allows stopping a saved non-active `account_id` without switching) and `preview?: bool`. |
+| `reap_orphan` | `endpoint` for a `[?]` runtime. Optionally include `session`/`name`, `cross_account?: bool`, and `preview?: bool`. |
+| `exec` | Run detached Python or Bash code in `/content`: `session` (or `name`), `language?` (`"python"` or `"bash"`, default `"python"`), `code` (up to 256 KiB), and `preview?: bool`. Max 4 concurrent runs. |
+| `cancel_exec` | `exec_id`. Sends `SIGTERM` then `SIGKILL` to the remote process group. |
+| `get_exec` | Optional `exec_id` (returns a single run) or omit to list all active/recent runs for the active account. |
 
 Session, deploy, app plugin and watchdog tools accept optional `expected_backend_mode` (`real`, `mock` or `null`) and `account_id` (string or `null`). Copy both values from the latest snapshot before issuing a lifecycle action, including cancellation. For an existing runtime, also pass its exact `endpoint` when supported. The server rejects a change in backend mode, a mismatch in the pinned account, or a replaced session name. A pending stop without an original endpoint requires manual verification.
 
@@ -67,9 +70,9 @@ A provision request inherits the guard default when it omits a field. For `max_r
 | Tool | Arguments and behavior |
 | :--- | :--- |
 | `colab_app_poll` | `{ since_rev?: integer \| null, force?: bool }`. Returns `{ unchanged: true, rev, server_ms }` when the app revision matches. Otherwise returns a full snapshot. `force: true` waits for a fresh sample. |
-| `colab_app_watchdog` | `{ session, action, hours?: number, endpoint?: string \| null, account_id?: string \| null }`. Actions are `arm`, `extend` and `cancel`. Hours range from 0.25 to 24. `extend` adds 2 hours by default and re-arms an exited watchdog. `cancel` clears runtime and idle limits. |
+| `colab_app_watchdog` | `{ session, action, hours?: number, endpoint?: string \| null, account_id?: string \| null, enforce_due?: bool }`. Actions are `arm`, `extend` and `cancel`. Hours range from 0.25 to 24. `extend` adds 2 hours by default and re-arms an exited watchdog; pass `enforce_due: true` to fail with `extension_not_due` when remaining time already exceeds the requested extension. `cancel` clears runtime and idle limits. |
 | `colab_app_accounts` | Requires `action`. `list` and `preview_switch` take no other arguments. `switch` takes `account_id` and `confirm: true`. `add` takes `account_id`, `label?`, `email?` (string or null) and `auth_mode?` (`adc` or `oauth2`, default `oauth2`). `remove` takes `account_id`. `set_hf_token` takes `token` (string stored in memory). |
-| `colab_app_plugins` | Requires `action`. `list` takes no other arguments. `search_hf`, `inspect_hf` and `deploy` take the same fields as their public counterparts. `install_dir` takes `path`. `install_git` takes `url` (HTTPS, SSH or `git@host:owner/repo.git`). `remove` takes `plugin_id`. `cancel_run` takes `run_id`. |
+| `colab_app_plugins` | Requires `action`. `list` and `reload` take no other arguments. `search_hf`, `inspect_hf`, `deploy` and `confirm_drive` take the same fields as their public counterparts. `install_dir` takes `path`. `install_git` takes `url` (HTTPS, SSH or `git@host:owner/repo.git`). `remove` takes `plugin_id`. `cancel_run` takes `run_id`. |
 | `colab_app_settings` | Requires `action`. `get` reads settings. `doctor` checks the environment. `update` takes a `patch` object. |
 
 `preview_switch` returns the `open_tunnels` and `active_sessions` counts, plus these arrays.
@@ -79,16 +82,19 @@ A provision request inherits the guard default when it omits a field. For `max_r
 - `unwatched_sessions` lists managed runtimes without an enforced VM auto-stop. Each row has `name`, `hardware` and `endpoint`.
 - `orphan_sessions` lists unmanaged runtimes, including named runtimes outside the ledger, with `endpoint`, `hardware` and `external_name` (string or null).
 
-The settings patch accepts `auth_mode`, `backend_mode` (`real` or `mock`), `locale` (`en` or `zh-CN`), `accelerator`, `high_mem`, `min_vram_mib`, `max_attempts`, `retry_delay_secs`, `max_concurrent_sessions`, `max_runtime_secs`, `idle_timeout_secs`, `max_spend_cu`, `min_balance_cu`, `poll_active_secs` and `poll_idle_secs`. Clear guard defaults using the same values as a provision request. The server chooses its CLI executable at startup. Settings edited in mock mode stay in memory. The server refuses to save mock as the startup mode while real runtimes, reservations, or pending stops remain.
+The settings patch accepts `auth_mode`, `backend_mode` (`real` or `mock`), `locale` (`en` or `zh-CN`), `accelerator`, `high_mem`, `min_vram_mib`, `max_attempts`, `retry_delay_secs`, `wait_for_capacity_secs` (0–14400, default 1800), `max_concurrent_sessions`, `max_runtime_secs`, `idle_timeout_secs`, `max_spend_cu`, `min_balance_cu`, `poll_active_secs`, `poll_idle_secs`, `disabled_plugins` (string array), and `pinned_plugins` (string array). Clear guard defaults using the same values as a provision request. The server chooses its CLI executable at startup. Settings edited in mock mode stay in memory. The server refuses to save mock as the startup mode while real runtimes, reservations, or pending stops remain.
 
-For both deploy tools, `deploy` uses the bundled `llama-cpp` when `plugin_id` is omitted. Pass a session name to use an existing runtime. Omit `session` or pass `null` to provision a runtime. `stop_on_failure` defaults to `false` when omitted or `null`. Set it to `true` to stop a runtime created by this deploy if it fails before `ready` and no other active deploy uses the runtime. The server records a `PendingStop` if it cannot verify release. `cancel` and `cancel_run` can find persisted deployment runs after a restart. Use inputs declared by the plugin manifest. Number inputs accept JSON numbers and numeric strings from forms. Omit an optional `api_key` or pass a string with no whitespace, control characters or leading `#`.
+For both deploy tools, `deploy` uses the bundled `llama-cpp` when `plugin_id` is omitted; `notebook-job` is also bundled for headless `.ipynb` runs with JSON `# @param` / papermill parameter injection and a sandboxed local results browser. `llama-cpp` supports `mmproj` (auto/none/filename), `mtp` (auto/on/off), `llama_tag` (pinned/latest/bNNNN), and validated `extra_args` (blocking `--host`/`--port`/`--api-key*`/`--ssl-*`). Pass a session name to use an existing runtime. Omit `session` or pass `null` to provision a runtime. `stop_on_failure` defaults to `false` when omitted or `null`. Set it to `true` to stop a runtime created by this deploy if it fails before `ready` and no other active deploy uses the runtime. Plugins declaring `needs = ["drive"]` pause and surface `drive_consent_url` until the user opens Google's consent page and confirms via `confirm_drive`. After a restart, persisted deployments automatically re-attach polling and restore endpoint tunnels (withholding logs/outputs fail-closed if the original run used secrets).
 
 ### Snapshot fields
 
-- `sessions` includes `started_at_epoch`, `uptime_secs`, `spend_cu`, `spend_estimated`, `external_name` and `start_source`. The source is `tracked`, `cli_history`, or `first_seen`. For `[?]` runtimes, the server reads local CLI history or uses the first observation. Their spend is an estimate. The observer does not execute code on the runtime.
-- `hardware_rates` maps each accelerator to `cu_per_hour` and `measured`. The server uses a settled standard-memory rate if available, then a settled high-memory rate, then the published standard-memory rate. Rates use compute units per hour. The rate for a sole runtime must stay stable for 120 seconds. If the concurrent rate was known, the server first waits for the rate to fall.
-- `pending_stops` includes the original `session`, `endpoint`, `is_orphan` flag and retry `status`. `plugin_runs` includes the run's original `endpoint` and a `created` flag that identifies deployments which provisioned a runtime.
-- `ended_sessions` lists up to ten ended runtimes for the active account, most recent first. Each row has `name`, `hardware`, `started_at_epoch`, `ended_at_epoch`, `duration_secs`, `spend_cu` (number or null) and `stop_reason` (`user`, `guard`, `provision` or `vanished`).
+- `sessions` includes `started_at_epoch`, `uptime_secs`, `spend_cu`, `spend_estimated`, `external_name`, `start_source` (`tracked`, `cli_history`, or `first_seen`), passive GCP `region` + localized `country` (`en` / `zh-CN`), and `drive_connected_at_epoch`. For `[?]` runtimes, the server reads local CLI history or uses the first observation without executing code on the runtime.
+- `hardware_rates` maps each accelerator to `cu_per_hour`, `measured`, `high_mem_cu_per_hour`, `high_mem_measured`, and per-VRAM-tier `tiers` / `high_mem_tiers` (e.g., A100 40 GB vs 80 GB). Rates record per-VRAM-tier measurements after a sole runtime settles for 120 seconds.
+- `code_runs` lists active and recent detached Python/Bash runs for the active account (`exec_id`, `session`, `language`, `state`, `output_file`, bounded `output`, `output_skipped_bytes`, `exit_code`, `error`).
+- `plugin_errors`, `plugins_dir`, and `community_plugins_url` expose invalid local plugin manifests and plugin directory metadata; local plugin edits hot-reload automatically.
+- `account_summaries` and `multi_account_totals` provide read-only balances, burn rates, and running session lists across all saved accounts without switching (emails are stripped in public snapshots).
+- `pending_stops` includes the original `session`, `endpoint`, `is_orphan` flag and retry `status`. `plugin_runs` includes the run's original `endpoint`, `created`, `drive_step`, and `drive_consent_url`.
+- `ended_sessions` lists up to ten ended runtimes for the active account, most recent first. Each row has `name`, `hardware`, `started_at_epoch`, `ended_at_epoch`, `duration_secs`, `spend_cu` (number or null) and `stop_reason`.
 
 ## 4. Cost-safety workflow
 

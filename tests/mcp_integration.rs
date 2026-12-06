@@ -296,6 +296,7 @@ fn axiomatic_design_lower_triangular_module_dependency_invariant() {
     let layers: &[(&str, usize)] = &[
         ("error", 0),
         ("util", 0),
+        ("location", 1),
         ("settings", 1),
         ("host", 2),
         ("accounts", 2),
@@ -307,9 +308,11 @@ fn axiomatic_design_lower_triangular_module_dependency_invariant() {
         ("guard", 5),
         ("watchdog", 5),
         ("tunnel", 6),
+        ("drive", 6),
         ("quant", 7),
         ("hf", 7),
         ("plugins", 7),
+        ("code_exec", 7),
     ];
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for &(module, my_layer) in layers {
@@ -418,9 +421,26 @@ fn session_snapshot_and_switch_preview_include_unmanaged_history() {
     assert!(orphan["watchdog"].is_null());
     assert!(!snapshot.to_string().contains("fixture-history"));
     assert_eq!(snapshot["hardware_rates"].as_object().unwrap().len(), 8);
+    assert_eq!(snapshot["hardware_rates"]["G4"]["cu_per_hour"], 11.20);
+    assert_eq!(snapshot["hardware_rates"]["G4"]["measured"], false);
     assert_eq!(
-        snapshot["hardware_rates"]["G4"],
-        json!({"cu_per_hour":8.90,"measured":false,"high_mem_cu_per_hour":8.90,"high_mem_measured":false})
+        snapshot["hardware_rates"]["G4"]["high_mem_cu_per_hour"],
+        11.20
+    );
+    assert_eq!(snapshot["hardware_rates"]["G4"]["high_mem_measured"], false);
+    assert_eq!(
+        snapshot["hardware_rates"]["G4"]["tiers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        snapshot["hardware_rates"]["A100"]["tiers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
     );
 
     let response = call(2, "colab_app_accounts", json!({"action":"preview_switch"}));
@@ -619,6 +639,8 @@ fn forced_mock_rejects_unsafe_actions_and_preserves_the_real_ledger() {
             high_mem: false,
             gpu: None,
             vram_mib: None,
+            region: None,
+            drive_connected_at: None,
             policy: GuardPolicy::default(),
             spend: SpendMeterState::new(123),
             watchdog: None,
@@ -974,6 +996,8 @@ fn real_account_switch_rejects_leaving_a_billing_oauth_profile() {
         high_mem: false,
         gpu: None,
         vram_mib: None,
+        region: None,
+        drive_connected_at: None,
         policy: GuardPolicy::default(),
         spend: SpendMeterState::new(colab_mcp::util::now_secs()),
         watchdog: None,
@@ -1526,6 +1550,7 @@ fn settings_hot_reload_and_structured_error_payloads_work_end_to_end() {
         shape: "HIGH_RAM".into(),
         variant: "GPU".into(),
         status: Some("running".into()),
+        region: None,
     };
     assert!(sess.high_mem());
 
@@ -1912,5 +1937,588 @@ fn resources_read_rewrites_byte0_ssr_theme() {
     assert!(html.contains("data-theme=\"light\" style=\"background:#F8FAFD;color-scheme:light\""));
     assert!(html.contains("<meta name=\"color-scheme\" content=\"light\">"));
     assert!(html.contains("<body style=\"background:#F8FAFD\">"));
+    coord.shutdown();
+}
+
+#[test]
+fn detached_code_exec_preview_run_cancel_and_session_metadata() {
+    let dir = PrivateDir::new(&std::env::temp_dir(), "code-exec-it").unwrap();
+    let coord = ColabCoordinator::with_host(dir.path().to_path_buf(), Some(true), Host::denied());
+    coord.refresh(true).unwrap();
+    let html = HtmlLoader::new(None);
+    let mut conn = init_connection(
+        "2025-11-25",
+        json!({"io.modelcontextprotocol/ui":{"mimeTypes":[APP_MIME]}}),
+        &coord,
+        &html,
+    );
+
+    // Verify region & country metadata on mock sessions
+    let status = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        1,
+        "tools/call",
+        json!({
+            "name": "colab_status",
+            "arguments": {}
+        }),
+    );
+    let sessions = status["result"]["structuredContent"]["sessions"]
+        .as_array()
+        .unwrap();
+    let g4 = sessions
+        .iter()
+        .find(|s| s["display_name"] == "c-g4-train")
+        .unwrap();
+    assert_eq!(g4["region"], "us-west1");
+    assert_eq!(g4["country"]["en"], "United States");
+
+    // Preview does not start a code run
+    let preview = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        2,
+        "tools/call",
+        json!({
+            "name": "colab_session_action",
+            "arguments": {
+                "action": "exec",
+                "session": "c-g4-train",
+                "language": "python",
+                "code": "print('hello')",
+                "preview": true
+            }
+        }),
+    );
+    assert_eq!(preview["result"]["isError"], false);
+    assert_eq!(preview["result"]["structuredContent"]["preview"], true);
+    assert_eq!(
+        preview["result"]["structuredContent"]["working_dir"],
+        "/content"
+    );
+    assert!(coord.list_code_execs().is_empty());
+
+    // Run Python code and wait for completion
+    let started = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        3,
+        "tools/call",
+        json!({
+            "name": "colab_session_action",
+            "arguments": {
+                "action": "exec",
+                "session": "c-g4-train",
+                "language": "python",
+                "code": "print('hello')"
+            }
+        }),
+    );
+    assert_eq!(started["result"]["isError"], false);
+    let exec_id = started["result"]["structuredContent"]["exec"]["exec_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for _ in 0..40 {
+        if coord
+            .get_code_exec(&exec_id)
+            .is_some_and(|r| r.state != "running")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let done = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        4,
+        "tools/call",
+        json!({
+            "name": "colab_session_action",
+            "arguments": { "action": "get_exec", "exec_id": exec_id }
+        }),
+    );
+    assert_eq!(
+        done["result"]["structuredContent"]["exec"]["state"],
+        "succeeded"
+    );
+    assert_eq!(done["result"]["structuredContent"]["exec"]["exit_code"], 0);
+
+    // Bash exit 1 reports failed state
+    let failing = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        5,
+        "tools/call",
+        json!({
+            "name": "colab_session_action",
+            "arguments": {
+                "action": "exec",
+                "session": "c-g4-train",
+                "language": "bash",
+                "code": "exit 1"
+            }
+        }),
+    );
+    let fail_id = failing["result"]["structuredContent"]["exec"]["exec_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for _ in 0..40 {
+        if coord
+            .get_code_exec(&fail_id)
+            .is_some_and(|r| r.state != "running")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let fail_info = coord.get_code_exec(&fail_id).unwrap();
+    assert_eq!(fail_info.state, "failed");
+    assert_eq!(fail_info.exit_code, Some(1));
+
+    // Watchdog extension_not_due guard via enforce_due: true
+    let not_due = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        6,
+        "tools/call",
+        json!({
+            "name": "colab_app_watchdog",
+            "arguments": {
+                "session": "c-g4-train",
+                "action": "extend",
+                "hours": 1.0,
+                "enforce_due": true
+            }
+        }),
+    );
+    assert_eq!(not_due["result"]["isError"], true);
+    assert_eq!(
+        not_due["result"]["structuredContent"]["kind"],
+        "extension_not_due"
+    );
+
+    let forced = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        7,
+        "tools/call",
+        json!({
+            "name": "colab_app_watchdog",
+            "arguments": {
+                "session": "c-g4-train",
+                "action": "extend",
+                "hours": 1.0,
+                "enforce_due": false
+            }
+        }),
+    );
+    assert_eq!(forced["result"]["isError"], false);
+    coord.shutdown();
+}
+
+#[test]
+fn drive_consent_plugin_flow_and_plugin_management_work_end_to_end() {
+    let dir = PrivateDir::new(&std::env::temp_dir(), "drive-plugin-it").unwrap();
+    let plugin_src = dir.path().join("src-drive-plugin");
+    fs::create_dir_all(&plugin_src).unwrap();
+    fs::write(
+        plugin_src.join("plugin.toml"),
+        r#"
+api = 1
+id = "drive-demo"
+version = "1.0.0"
+needs = ["drive"]
+
+[name]
+en = "Drive Demo"
+
+[provision]
+accelerator = "G4"
+
+[run]
+script = "worker.py"
+"#,
+    )
+    .unwrap();
+    fs::write(plugin_src.join("worker.py"), "print('ok')\n").unwrap();
+
+    // Also add an invalid plugin directory directly inside data_dir/plugins to verify load error surfacing
+    let broken_dir = dir.path().join("plugins").join("broken-plugin");
+    fs::create_dir_all(&broken_dir).unwrap();
+    fs::write(broken_dir.join("plugin.toml"), "not valid toml = [").unwrap();
+
+    let coord = ColabCoordinator::with_host(dir.path().to_path_buf(), Some(true), Host::denied());
+    coord.refresh(true).unwrap();
+    let html = HtmlLoader::new(None);
+    let mut conn = init_connection(
+        "2025-11-25",
+        json!({"io.modelcontextprotocol/ui":{"mimeTypes":[APP_MIME]}}),
+        &coord,
+        &html,
+    );
+
+    // Reload surfaces broken plugin error alongside bundled llama-cpp + notebook-job
+    let reloaded = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        1,
+        "tools/call",
+        json!({
+            "name": "colab_app_plugins",
+            "arguments": { "action": "reload" }
+        }),
+    );
+    assert_eq!(reloaded["result"]["isError"], false);
+    assert_eq!(
+        reloaded["result"]["structuredContent"]["plugin_errors"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Install drive-demo plugin
+    let installed = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        2,
+        "tools/call",
+        json!({
+            "name": "colab_app_plugins",
+            "arguments": { "action": "install_dir", "path": plugin_src.to_str().unwrap() }
+        }),
+    );
+    assert_eq!(installed["result"]["isError"], false);
+
+    // Preview discloses Drive warning
+    let preview = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        3,
+        "tools/call",
+        json!({
+            "name": "colab_deploy_action",
+            "arguments": {
+                "action": "deploy",
+                "plugin_id": "drive-demo",
+                "session": "c-g4-train",
+                "preview": true
+            }
+        }),
+    );
+    assert_eq!(preview["result"]["isError"], false);
+    assert_eq!(preview["result"]["structuredContent"]["needs_drive"], true);
+    assert!(preview["result"]["structuredContent"]["drive_warning"].is_string());
+
+    // Disable plugin via settings -> deploy refused
+    let disable = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        4,
+        "tools/call",
+        json!({
+            "name": "colab_app_settings",
+            "arguments": {
+                "action": "update",
+                "patch": {
+                    "disabled_plugins": ["drive-demo"],
+                    "pinned_plugins": ["notebook-job"]
+                }
+            }
+        }),
+    );
+    assert_eq!(disable["result"]["isError"], false);
+    assert_eq!(
+        disable["result"]["structuredContent"]["settings"]["pinned_plugins"],
+        json!(["notebook-job"])
+    );
+    let blocked = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        5,
+        "tools/call",
+        json!({
+            "name": "colab_deploy_action",
+            "arguments": { "action": "deploy", "plugin_id": "drive-demo", "session": "c-g4-train" }
+        }),
+    );
+    assert_eq!(blocked["result"]["isError"], true);
+    assert!(blocked["result"]["structuredContent"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("disabled"));
+
+    // Re-enable and start deploy -> waits for Drive consent -> confirm_drive -> ready!
+    let _ = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        6,
+        "tools/call",
+        json!({
+            "name": "colab_app_settings",
+            "arguments": { "action": "update", "patch": { "disabled_plugins": [] } }
+        }),
+    );
+    let deploy = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        7,
+        "tools/call",
+        json!({
+            "name": "colab_deploy_action",
+            "arguments": { "action": "deploy", "plugin_id": "drive-demo", "session": "c-g4-train" }
+        }),
+    );
+    assert_eq!(deploy["result"]["isError"], false);
+    let run_id = deploy["result"]["structuredContent"]["run"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut saw_consent = false;
+    for _ in 0..80 {
+        let snap = coord
+            .cached_snapshot()
+            .json(None, std::time::Instant::now());
+        if let Some(run) = snap["plugin_runs"]
+            .as_array()
+            .and_then(|rs| rs.iter().find(|r| r["run_id"] == run_id))
+        {
+            if run["drive_consent_url"].as_str().is_some() {
+                saw_consent = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        saw_consent,
+        "expected deploy to pause for explicit Drive consent URL"
+    );
+
+    let confirm = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        8,
+        "tools/call",
+        json!({
+            "name": "colab_deploy_action",
+            "arguments": { "action": "confirm_drive", "session": "c-g4-train" }
+        }),
+    );
+    assert_eq!(confirm["result"]["isError"], false);
+
+    let mut reached_ready = false;
+    for _ in 0..80 {
+        let snap = coord
+            .cached_snapshot()
+            .json(None, std::time::Instant::now());
+        if let Some(run) = snap["plugin_runs"]
+            .as_array()
+            .and_then(|rs| rs.iter().find(|r| r["run_id"] == run_id))
+        {
+            if run["state"] == "ready" {
+                reached_ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        reached_ready,
+        "expected drive-demo deploy to become ready after confirmation"
+    );
+
+    let snap = coord
+        .cached_snapshot()
+        .public_json(std::time::Instant::now());
+    let g4 = snap["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["display_name"] == "c-g4-train")
+        .unwrap();
+    assert!(g4["drive_connected_at_epoch"].as_u64().is_some());
+    coord.shutdown();
+}
+
+#[test]
+fn multi_account_overview_and_cross_account_stop_preserve_stale_guard() {
+    let dir = PrivateDir::new(&std::env::temp_dir(), "multi-acct-it").unwrap();
+    let coord = ColabCoordinator::with_host(dir.path().to_path_buf(), Some(true), Host::denied());
+    coord.refresh(true).unwrap();
+    let html = HtmlLoader::new(None);
+    let mut conn = init_connection(
+        "2025-11-25",
+        json!({"io.modelcontextprotocol/ui":{"mimeTypes":[APP_MIME]}}),
+        &coord,
+        &html,
+    );
+
+    // Add second saved account with private email, switch to it, allocate a runtime, then switch back
+    let added = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        1,
+        "tools/call",
+        json!({
+            "name": "colab_app_accounts",
+            "arguments": {
+                "action": "add",
+                "account_id": "acct-secondary",
+                "label": "Secondary Lab",
+                "email": "secret-second@example.invalid",
+                "auth_mode": "adc"
+            }
+        }),
+    );
+    assert_eq!(added["result"]["isError"], false);
+    let _ = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        2,
+        "tools/call",
+        json!({
+            "name": "colab_app_accounts",
+            "arguments": { "action": "switch", "account_id": "acct-secondary", "confirm": true }
+        }),
+    );
+    let prov = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        3,
+        "tools/call",
+        json!({
+            "name": "colab_session_action",
+            "arguments": { "action": "provision", "name": "sec-t4", "accelerator": "T4" }
+        }),
+    );
+    assert_eq!(prov["result"]["isError"], false);
+    let jid = prov["result"]["structuredContent"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for _ in 0..80 {
+        let s = coord
+            .cached_snapshot()
+            .json(None, std::time::Instant::now());
+        if s["provision_jobs"]
+            .as_array()
+            .and_then(|js| js.iter().find(|j| j["job_id"] == jid))
+            .is_some_and(|j| j["done"] == true)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    coord.refresh(true).unwrap();
+
+    // Switch back to default ADC account
+    let _ = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        4,
+        "tools/call",
+        json!({
+            "name": "colab_app_accounts",
+            "arguments": { "action": "switch", "account_id": colab_mcp::accounts::ADC_ACCOUNT_ID, "confirm": true }
+        }),
+    );
+    coord.refresh(true).unwrap();
+    // Allow background secondary refresh to finish
+    for _ in 0..40 {
+        let s = coord
+            .cached_snapshot()
+            .public_json(std::time::Instant::now());
+        if s["multi_account_totals"]["accounts_with_balance"].as_u64() == Some(2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let pub_snap = coord
+        .cached_snapshot()
+        .public_json(std::time::Instant::now());
+    assert!(!pub_snap
+        .to_string()
+        .contains("secret-second@example.invalid"));
+    assert_eq!(pub_snap["multi_account_totals"]["account_count"], 2);
+    assert_eq!(pub_snap["multi_account_totals"]["accounts_with_balance"], 2);
+    assert!(
+        pub_snap["multi_account_totals"]["total_sessions"]
+            .as_u64()
+            .unwrap()
+            >= 3
+    );
+
+    // Without cross_account: true, stopping a secondary account session MUST fail with account mismatch
+    let rejected = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        5,
+        "tools/call",
+        json!({
+            "name": "colab_session_action",
+            "arguments": {
+                "action": "stop",
+                "session": "sec-t4",
+                "account_id": "acct-secondary"
+            }
+        }),
+    );
+    assert_eq!(rejected["result"]["isError"], true);
+    assert!(rejected["result"]["structuredContent"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("account mismatch"));
+
+    // With cross_account: true, stopping secondary account's runtime succeeds WITHOUT switching active account!
+    let stopped = rpc(
+        &mut conn,
+        &coord,
+        &html,
+        6,
+        "tools/call",
+        json!({
+            "name": "colab_session_action",
+            "arguments": {
+                "action": "stop",
+                "session": "sec-t4",
+                "account_id": "acct-secondary",
+                "cross_account": true
+            }
+        }),
+    );
+    assert_eq!(stopped["result"]["isError"], false);
+    assert_eq!(stopped["result"]["structuredContent"]["stopped"], true);
+    assert_eq!(
+        coord
+            .cached_snapshot()
+            .public_json(std::time::Instant::now())["active_account"]["id"],
+        colab_mcp::accounts::ADC_ACCOUNT_ID
+    );
     coord.shutdown();
 }

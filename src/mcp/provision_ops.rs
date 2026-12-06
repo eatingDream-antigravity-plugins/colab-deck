@@ -6,7 +6,7 @@ use super::coordinator::{
 };
 use super::session_ops::sync_watchdog_policy;
 use crate::accounts::ADC_ACCOUNT_ID;
-use crate::cli::{HardwareProbe, ServerSession};
+use crate::cli::{read_session, HardwareProbe, ServerSession};
 use crate::error::{Error, ErrorKind, Result};
 use crate::provision::{
     provision_with_tracking, AllocationUpdate, OnExhausted, ProvisionEvent, ProvisionSpec,
@@ -337,6 +337,13 @@ impl ColabCoordinator {
                 "no attributable runtime endpoint",
             )
         })?;
+        let region = if context.backend.is_mock() {
+            Some("us-central1".to_owned())
+        } else {
+            read_session(&context.state_file, &spec.name)
+                .and_then(|row| row.get("url")?.as_str().map(str::to_owned))
+                .and_then(|url| crate::location::region_of_url(&url))
+        };
         self.with_endpoint(key, &endpoint, || {
             self.update_ledger(key.mode, |ledger| {
                 let row = ledger
@@ -347,6 +354,7 @@ impl ColabCoordinator {
                     .ok_or_else(allocation_stopped)?;
                 row.gpu = outcome.hardware.gpu;
                 row.vram_mib = outcome.hardware.vram_mib;
+                row.region = region.clone();
                 row.below_spec = outcome.below_spec;
                 Ok(())
             })?;
@@ -367,6 +375,7 @@ impl ColabCoordinator {
                         .into(),
                         variant: String::new(),
                         status: None,
+                        region: region.clone(),
                     });
                 }
             }
@@ -417,6 +426,78 @@ impl ColabCoordinator {
         Ok(endpoint)
     }
 
+    pub(crate) fn preview_provision_in(
+        &self,
+        context: &AccountContext,
+        req: ProvisionRequest,
+    ) -> Result<serde_json::Value> {
+        let (defaults, ledger) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.settings_for(context.key.mode).defaults.clone(),
+                state.ledger(context.key.mode).clone(),
+            )
+        };
+        let accelerator = req.accelerator.unwrap_or(defaults.accelerator);
+        let name = req
+            .name
+            .unwrap_or_else(|| self.session_name(context, accelerator));
+        let high_mem = req.high_mem.unwrap_or(defaults.high_mem);
+        let min_vram_mib = req
+            .min_vram_mib
+            .unwrap_or(defaults.min_vram_mib)
+            .filter(|&m| m > 0 && accelerator.is_gpu());
+        let spec = ProvisionSpec {
+            name,
+            accelerator,
+            high_mem,
+            min_vram_mib,
+            max_attempts: req.max_attempts.unwrap_or(defaults.max_attempts),
+            retry_delay_secs: defaults.retry_delay_secs,
+            wait_for_capacity_secs: req
+                .wait_for_capacity_secs
+                .unwrap_or(defaults.wait_for_capacity_secs)
+                .min(14_400),
+            on_exhausted: OnExhausted::StopAndFail,
+        };
+        spec.validate()?;
+        let policy = GuardPolicy {
+            max_runtime_secs: req
+                .max_runtime_secs
+                .unwrap_or(defaults.guard.max_runtime_secs)
+                .filter(|&secs| secs != 0),
+            idle_timeout_secs: req
+                .idle_timeout_secs
+                .unwrap_or(defaults.guard.idle_timeout_secs)
+                .filter(|&secs| secs != 0),
+            max_spend_cu: req
+                .max_spend_cu
+                .unwrap_or(defaults.guard.max_spend_cu)
+                .filter(|&cu| cu != 0.0),
+            min_balance_cu: req.min_balance_cu.unwrap_or(defaults.guard.min_balance_cu),
+        };
+        policy.validate()?;
+        let rates = crate::usage::expected_rates_for(
+            spec.accelerator,
+            spec.high_mem && spec.accelerator.supports_high_mem(),
+            spec.min_vram_mib,
+            &ledger,
+        );
+        Ok(serde_json::json!({
+            "preview": true,
+            "action": "provision",
+            "account_id": context.key.id,
+            "name": spec.name,
+            "accelerator": spec.accelerator,
+            "high_mem": spec.high_mem && spec.accelerator.supports_high_mem(),
+            "min_vram_mib": spec.min_vram_mib,
+            "max_attempts": spec.max_attempts,
+            "wait_for_capacity_secs": spec.wait_for_capacity_secs,
+            "guard": policy,
+            "expected_rates": rates,
+        }))
+    }
+
     pub fn start_provision(self: &Arc<Self>, req: ProvisionRequest) -> Result<ProvisionJobView> {
         self.start_provision_in(self.active_context()?, req)
     }
@@ -447,6 +528,10 @@ impl ColabCoordinator {
                 .filter(|&m| m > 0 && accelerator.is_gpu()),
             max_attempts: req.max_attempts.unwrap_or(defaults.max_attempts),
             retry_delay_secs: defaults.retry_delay_secs,
+            wait_for_capacity_secs: req
+                .wait_for_capacity_secs
+                .unwrap_or(defaults.wait_for_capacity_secs)
+                .min(14_400),
             on_exhausted: OnExhausted::StopAndFail,
         };
         spec.validate()?;
@@ -602,6 +687,8 @@ pub(super) fn tracked_session(
         high_mem: spec.high_mem,
         gpu: hw.gpu,
         vram_mib: hw.vram_mib,
+        region: None,
+        drive_connected_at: None,
         policy,
         spend: SpendMeterState::new(started_at),
         watchdog: None,
@@ -635,6 +722,24 @@ pub(super) fn format_prov_event(ev: &ProvisionEvent, zh: bool) -> String {
                 format!("第 {attempt} 次申请失败")
             } else {
                 format!("Try {attempt} failed: {message}")
+            }
+        }
+        ProvisionEvent::WaitingForCapacity {
+            accelerator,
+            refused,
+            waited_secs,
+            max_wait_secs,
+            ..
+        } => {
+            let acc = accelerator.as_str();
+            if zh {
+                format!(
+                    "暂无空闲 {acc}（第 {refused} 次等待，已等 {waited_secs}/{max_wait_secs} 秒）…"
+                )
+            } else {
+                format!(
+                    "Waiting for free {acc} (attempt {refused}, {waited_secs}/{max_wait_secs}s)…"
+                )
             }
         }
         ProvisionEvent::Probed { gpu, vram_mib, .. } => format!(

@@ -32,10 +32,10 @@ Colab Deck starts, watches, and stops Colab sessions, forwards ports, and deploy
 ## Why Colab Deck
 
 - **Never forget a running GPU**: Pairs an independent VM-side watchdog (hard deadline + idle auto-stop that survives closing your laptop) with host-side spend caps, balance floors, and one-click cleanup for external browser sessions.
-- **Target the exact VRAM you need**: Provision CPU, GPU, or TPU runtimes with automatic `min_vram_mib` retry loops (for example, guaranteeing an 80 GB A100) and instant balance/burn-rate telemetry across ADC and multi-account OAuth2 profiles.
-- **Clean local SSH port forwards**: Bind Colab services to `127.0.0.1` without touching `~/.ssh/config`, blocking reserved VM port `8080`, and refusing blind reconnects that could silently spin up a second billed VM.
-- **One-click GGUF model serving**: Search Hugging Face GGUF repos, check VRAM quantization fit before allocating, and deploy `llama.cpp` on a Colab GPU with live logs and a ready local `/v1` endpoint.
-- **Zero-billing Demo mode**: Test every panel flow locally with `colab-mcp serve --mock` before spending a single Compute Unit.
+- **Target the exact VRAM you need**: Provision CPU, GPU, or TPU runtimes with automatic `min_vram_mib` retry loops (for example, guaranteeing an 80 GB A100), capacity-wait queueing when GPUs are temporarily sold out (`HTTP 503`), passive GCP region/country detection, and per-VRAM burn-rate telemetry across ADC and multi-account OAuth2 profiles (with read-only multi-account overview and cross-account emergency stop).
+- **Clean local SSH port forwards & detached code execution**: Bind Colab services strictly to `127.0.0.1` without touching `~/.ssh/config`, blocking reserved VM port `8080`, refusing blind reconnects, and running detached Python/Bash scripts in `/content` with incremental output streaming and cancellation.
+- **Bundled VM plugins & explicit-consent Drive mount**: Search Hugging Face GGUF repos, check VRAM fit before allocating, and deploy `llama-cpp` (with vision `mmproj`, MTP, release tags, GGUF KV estimation, and `extra_args`) or `notebook-job` (headless `.ipynb` execution with live cell logs and local results server). Plugins declaring `needs = ["drive"]` require explicit interactive user consent before mounting Google Drive, with live plugin hot-reload, enable/disable, and pin-to-overview controls.
+- **Scriptable CLI & Zero-billing Demo mode**: Automate workflows from the terminal via `colab-mcp ctl` (two-step preview-before-`--yes` safety) or test every panel flow locally with `colab-mcp serve --mock` before spending a single Compute Unit.
 
 ## Quick Start
 
@@ -86,6 +86,6 @@ Part of the [Antigravity Plugins](https://github.com/eatingDream-antigravity-plu
 
 ## Acknowledgments & License
 
-Inspired by and incorporating MIT-licensed components (VM watchdog and plugin manifest conventions) from [scarletkc/colab-playground](https://github.com/scarletkc/colab-playground) (`Copyright (c) 2026 ScarletKc`). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full attribution and license text.
+Inspired by and incorporating MIT-licensed designs and components from [scarletkc/colab-playground](https://github.com/scarletkc/colab-playground) (`Copyright (c) 2026 ScarletKc`). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full attribution and license text.
 
 Licensed under the [MIT License](LICENSE).

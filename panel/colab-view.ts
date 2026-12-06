@@ -7,12 +7,32 @@ export interface ColabAccount { id: string; label?: string; email?: string | nul
 export interface ColabWatchdog { armed?: boolean; deadline_epoch?: number | null; remaining_secs?: number | null; }
 export interface ColabGuardConcern { kind?: string; limit?: string; current?: number; threshold?: number; }
 export interface ColabGuardDecision { decision?: string; concerns?: ColabGuardConcern[]; }
+export interface ColabRegionCountry { en?: string; "zh-CN"?: string; }
+export interface ColabExpectedRate { vram_gib?: number | null; high_mem?: boolean; cu_per_hour?: number | null; source?: string; measured_at_epoch?: number | null; }
 export interface ColabSession {
   display_name?: string; endpoint?: string; hardware?: string; watchdog?: ColabWatchdog | null; is_orphan?: boolean;
-  shape?: string; gpu?: string; vram_mib?: number; rate_cu_per_hour?: number | null; rate_measured?: boolean;
+  shape?: string; gpu?: string; vram_mib?: number; region?: string | null; country?: ColabRegionCountry | null;
+  drive_connected_at_epoch?: number | null; rate_cu_per_hour?: number | null; rate_measured?: boolean;
   pending_stop?: boolean; state?: string; external_name?: string; started_at_epoch?: number | null;
   uptime_secs?: number | null; start_source?: string; spend_cu?: number | null; spend_estimated?: boolean;
   guard_decision?: ColabGuardDecision | null;
+}
+export interface ColabCodeRun {
+  exec_id: string; session: string; endpoint?: string | null; language: string; code_bytes: number; state: string;
+  output_file?: string | null; output?: string; output_skipped_bytes?: number; exit_code?: number | null;
+  started_at_secs?: number; ended_at_secs?: number | null; error?: string | null;
+}
+export interface ColabPluginLoadError { dir: string; message: string; }
+export interface ColabAccountSummarySession { display_name?: string; is_orphan?: boolean; endpoint?: string; hardware?: string; region?: string | null; country?: ColabRegionCountry | null; }
+export interface ColabAccountSummary {
+  id: string; label?: string; email?: string | null; auth_mode?: string; active?: boolean;
+  balance_cu?: number | null; projected_balance_cu?: number | null; rate_cu_per_hour?: number | null;
+  stale?: boolean; sampled_at_epoch?: number | null; session_count?: number;
+  sessions?: ColabAccountSummarySession[]; error?: string | null;
+}
+export interface ColabMultiAccountTotals {
+  account_count?: number; accounts_with_balance?: number; total_balance_cu?: number | null;
+  total_projected_balance_cu?: number | null; total_rate_cu_per_hour?: number; total_sessions?: number;
 }
 export interface ColabPendingStop { endpoint?: string; session?: string; is_orphan?: boolean; status?: { last_error?: string } | null; }
 export interface ColabProvisionJob { job_id: string; name?: string; accelerator?: string; done?: boolean; error?: unknown; last_status?: string; }
@@ -20,26 +40,29 @@ export interface ColabEndedSession { name?: string; hardware?: string; stop_reas
 export interface ColabTunnel { id: number | string; local_url: string; spec: { session: string; remote_port: number }; state?: { state?: string; error?: { ui_kind?: string; localized?: LocalizedText | null } | null } | null; healthy?: boolean | null; }
 export interface ColabPluginInput { id: string; type?: string; label?: LocalizedText; help?: LocalizedText; default?: string | number | boolean; options?: string[]; required?: boolean; }
 export interface ColabPluginStage { id: string; label?: LocalizedText; }
-export interface ColabPluginItem { manifest: { id: string; name?: LocalizedText; description?: LocalizedText; provision?: { accelerator?: string }; inputs?: ColabPluginInput[]; stages?: ColabPluginStage[]; }; }
+export interface ColabPluginItem { bundled?: boolean; manifest: { id: string; name?: LocalizedText; description?: LocalizedText; needs?: string[]; provision?: { accelerator?: string }; inputs?: ColabPluginInput[]; stages?: ColabPluginStage[]; }; }
 export interface ColabPluginEndpoint { local_url?: string; path?: string; kind?: string; }
-export interface ColabPluginRun { run_id: string; state?: string; stage?: string; progress?: number | null; session?: string; endpoint?: string; plugin_id?: string; message?: string; endpoints?: ColabPluginEndpoint[]; log_tail?: string[]; created?: boolean; }
+export interface ColabPluginRun { run_id: string; state?: string; stage?: string; progress?: number | null; session?: string; endpoint?: string; plugin_id?: string; message?: string; endpoints?: ColabPluginEndpoint[]; log_tail?: string[]; created?: boolean; drive_step?: string | null; drive_consent_url?: string | null; }
 export interface ColabHfModel { id: string; downloads: number; }
 export interface ColabHfFitItem { vram_gib: number; fits: boolean; quant?: string; kv?: string; }
 export interface ColabHfFitResult { repo: string; fits?: ColabHfFitItem[]; }
 export interface ColabSwitchPreviewData { closing_tunnels?: unknown[]; open_tunnels?: number; watched_sessions?: { name: string; remaining_secs?: number | null }[]; unwatched_sessions?: { name: string }[]; orphan_sessions?: { external_name?: string; hardware?: string; endpoint?: string }[]; }
 export interface ColabGuardSettings { max_runtime_secs?: number | null; idle_timeout_secs?: number | null; max_spend_cu?: number | null; min_balance_cu?: number | null; }
-export interface ColabSettings { locale?: string; theme?: string; last_host_theme?: string; defaults?: { accelerator?: string; min_vram_mib?: number | null; high_mem?: boolean; max_concurrent_sessions?: number; poll_active_secs?: number; poll_idle_secs?: number; guard?: ColabGuardSettings; }; }
+export interface ColabSettings { locale?: string; theme?: string; last_host_theme?: string; disabled_plugins?: string[]; pinned_plugins?: string[]; defaults?: { accelerator?: string; min_vram_mib?: number | null; high_mem?: boolean; wait_for_capacity_secs?: number; max_concurrent_sessions?: number; poll_active_secs?: number; poll_idle_secs?: number; guard?: ColabGuardSettings; }; }
 export interface ColabSnap {
   rev: number; bootTs?: number; partial?: boolean; unchanged?: boolean; syncing?: boolean; backend_mode?: string;
   guard_paused?: boolean; host_guard_paused?: boolean; settings_error?: string | null; last_error?: string | null;
   last_error_kind?: string | null; last_error_localized?: LocalizedText | null; active_account?: ColabAccount | null;
   accounts?: ColabAccount[]; settings?: ColabSettings; settings_path?: string;
-  env?: { colab_found?: boolean; colab_version?: string; adc_file_present?: boolean; ssh_key_ready?: boolean; colab_path?: string } | null;
+  env?: { colab_found?: boolean; colab_version?: string; colab_version_ok?: boolean | null; adc_file_present?: boolean; ssh_key_ready?: boolean; colab_path?: string; unadopted_cli_sessions?: number; install_hint?: string; login_hint?: string } | null;
   usage?: { projected_balance_cu?: number | null; stale?: boolean; rate_cu_per_hour?: number | null; eta_secs?: number | null } | null;
   balance_history?: BalancePoint[]; sessions?: ColabSession[]; pending_stops?: ColabPendingStop[];
   provision_jobs?: ColabProvisionJob[]; ended_sessions?: ColabEndedSession[]; tunnels?: ColabTunnel[];
-  plugins?: ColabPluginItem[]; plugin_runs?: ColabPluginRun[]; hf_token_set?: boolean;
-  hardware_rates?: Record<string, { cu_per_hour?: number; measured?: boolean; high_mem_cu_per_hour?: number | null; high_mem_measured?: boolean }>;
+  plugins?: ColabPluginItem[]; plugin_runs?: ColabPluginRun[]; code_runs?: ColabCodeRun[];
+  plugin_errors?: ColabPluginLoadError[]; plugins_dir?: string; community_plugins_url?: string;
+  account_summaries?: ColabAccountSummary[]; multi_account_totals?: ColabMultiAccountTotals;
+  hf_token_set?: boolean;
+  hardware_rates?: Record<string, { cu_per_hour?: number; measured?: boolean; high_mem_cu_per_hour?: number | null; high_mem_measured?: boolean; tiers?: ColabExpectedRate[]; high_mem_tiers?: ColabExpectedRate[] }>;
   server_ms?: number; snapshot?: ColabSnap;
 }
 export interface ColabMcpToolResult extends ToolCallResult { isError?: boolean; content?: Array<{ type?: string; text?: string }>; }
@@ -92,7 +115,7 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
   const DC = host.doc, win = host.win, embedded = host.embedded, rpcGate = host.rpcGate ?? createHostRpcGate();
   const ST = String, CT = clearTimeout, OA = Object.assign, OE = Object.entries;
   const { round: MR, max: MX, min: MN } = Math, NF = Number.isFinite, NI = Number.isInteger;
-  const ACCS = "G4 A100 H100 L4 T4 NONE V5E1 V6E1".split(" "), GPU_ACCS = ACCS.slice(0, 5), NO_HM = new Set(["L4", "V5E1", "V6E1"]);
+  const ACCS = "G4 A100 H100 L4 T4 NONE V5E1 V6E1".split(" "), GPU_ACCS = ACCS.slice(0, 5), NO_HM = new Set(["L4", "G4", "H100", "V5E1", "V6E1"]);
   const TABS: readonly TabId[] = ["overview", "sessions", "tunnels", "deploy", "settings"];
   const NS = "http://www.w3.org/2000/svg", CK = "checkbox", NM = "number", PW = "password";
   const CM = (x: string): string => `colab_${x}`, TS = CM("session_action"), TT = CM("tunnel_action"), TP = CM("app_plugins"), TA = CM("app_accounts"), TK = CM("app_settings"), TW = CM("app_watchdog"), LL = "llama-cpp";
@@ -230,7 +253,25 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
   const sName = ({ is_orphan: o, external_name: e, display_name: d, hardware: h }: ColabSession): string => o ? (e || extLbl(h)) : (isUnk(d) ? extLbl(h) : d!);
   const upTxt = (x: ColabSession): string => { const d = dur(liveUp(x)); return `${t("up")} ${x.start_source === "first_seen" ? (lang === ZH ? `${d}以上` : `${d}+`) : d}`; };
   const spTxt = (x: ColabSession): string => `${t("sp")} ${x.spend_cu != null ? `${x.spend_estimated ? "≈ " : ""}${fmtCu(x.spend_cu)} CU` : "—"}`;
-  const rateTxt = (a: string, hi?: boolean): string => { const r = snap?.hardware_rates?.[a]; if (!r) return ""; const u = hi && !NO_HM.has(a) && r.high_mem_cu_per_hour != null; return `≈ ${fmtCu(u ? r.high_mem_cu_per_hour : r.cu_per_hour)} CU/h (${t((u ? r.high_mem_measured : r.measured) ? "me" : "es")})`; };
+  const locRegion = (reg?: string | null, c?: ColabRegionCountry | null): string | null => { if (!reg) return null; const cn = c ? (c[lang] || c.en) : ""; return cn ? `${cn} (${reg})` : reg; };
+  const rateTxt = (a: string, hi?: boolean, minVramMib?: number | null): string => {
+    const r = snap?.hardware_rates?.[a]; if (!r) return "";
+    const u = !!(hi && !NO_HM.has(a));
+    const rawTiers = u && r.high_mem_tiers?.length ? r.high_mem_tiers : r.tiers;
+    if (rawTiers && rawTiers.length > 1) {
+      const minGib = minVramMib && minVramMib > 0 ? minVramMib / 1024 : 0;
+      const filtered = minGib > 0 ? rawTiers.filter((x) => !x.vram_gib || x.vram_gib >= minGib) : rawTiers;
+      const shown = filtered.length ? filtered : rawTiers;
+      return shown.map((x) => {
+        const pfx = x.vram_gib ? `${x.vram_gib} GB: ` : "";
+        if (x.cu_per_hour == null) return `${pfx}${t("uk")}`;
+        const meas = x.source === "measured";
+        return `${pfx}${meas ? "" : "≈ "}${fmtCu(x.cu_per_hour)} CU/h (${t(meas ? "me" : "es")})`;
+      }).join(" · ");
+    }
+    const useHi = u && r.high_mem_cu_per_hour != null;
+    return `≈ ${fmtCu(useHi ? r.high_mem_cu_per_hour : r.cu_per_hour)} CU/h (${t((useHi ? r.high_mem_measured : r.measured) ? "me" : "es")})`;
+  };
   const L0: Record<string, string> = { runtime: "r", spend: "s", balance: "b" };
   const fmtWarn = ({ kind: k, limit: l, current: c, threshold: h }: ColabGuardConcern): string => { const p = (l && L0[l]) || "b"; return k === "usage_unknown" ? t("wu", { l: t(`l${p}`) }) : t(`w${p}`, p === "r" ? { c: dur(c), t: dur(h) } : { c: fmtCu(c), t: fmtCu(h) }); };
   const fmtTick = (sec: number, isL: boolean): string => { const d = new Date(sec * 1e3), p = (n: number): string => ST(n).padStart(2, "0"); return isL ? `${p(d.getMonth() + 1)}-${p(d.getDate())}` : `${p(d.getHours())}:${p(d.getMinutes())}`; };
@@ -257,11 +298,40 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
     const svg = S("svg", { class: "sp", viewBox: "0 0 320 68", preserveAspectRatio: "none" }, S("path", { d: "M0 6H320M0 34H320M0 62H320", stroke: "var(--l2)", "vector-effect": "non-scaling-stroke" }), area, poly, tip);
     const spEmp = R(DH("ce"), "ce"), xRow = DV("cx", ...xs), spC = DH("cd", RW(RL(spTitle, spD), DV("seg", ...rBtns)), DV("cg", yCol, DV("ov", svg, spEmp), xRow));
     const wL = DV(LS), wC = CK0(WN, R(DV(TT0), "gw"), wL), oL = DV(LS), oC = CK0(WN, R(DV(TT0), "ot"), R(DV(MU), "od"), oL);
+    const ppL = RL(), ppC = DH("cd", R(DV(TT0), "pp"), ppL);
+    const maT = SP(MT), maL = DV(LS), maC = DH("cd", RW(R(DV(TT0), "ma"), maT), maL);
     const ovMore = E("details", { c: "more more-s" }, E("summary", null, R(SP(), "mr2"), " ▾"), DV("more-pop", B("b", "gt", "fw", { "data-v": "tunnels" })));
     const ovActs = DV("ov-acts", SP(), RL(B("b p", "ng0", "ng"), B("b", "gt", "dg", { "data-v": "deploy" }), ovMore));
-    panes.overview.append(ovActs, DV("cd hero", DV("hg", ...cs.map((c) => c[0]))), suC, psEl, spC, wC, oC);
+    panes.overview.append(ovActs, DV("cd hero", DV("hg", ...cs.map((c) => c[0]))), suC, psEl, ppC, spC, maC, wC, oC);
     return (s: ColabSnap): void => {
-      const { usage: u, sessions: ss = [], pending_stops: pss = [], syncing: sy, backend_mode: bm, balance_history: bh = [] } = s, env = s.env || {};
+      const { usage: u, sessions: ss = [], pending_stops: pss = [], syncing: sy, backend_mode: bm, balance_history: bh = [], plugins: plgs = [], account_summaries: aSums = [], multi_account_totals: maTot } = s, env = s.env || {};
+      const dis = new Set(s.settings?.disabled_plugins || []), pins = (s.settings?.pinned_plugins || []).map((id) => plgs.find((p) => p.manifest.id === id && !dis.has(id))).filter((p): p is ColabPluginItem => Boolean(p));
+      H(ppC, !pins.length);
+      if (pins.length) sync(ppL, pins, (p) => p.manifest.id, () => [BS("c", "gp0")] as const, (r, p) => { D(r[0], "id", p.manifest.id); T(r[0], loc(p.manifest.name) || p.manifest.id); });
+      H(maC, aSums.length < 2);
+      if (aSums.length >= 2) {
+        const tb = maTot?.total_projected_balance_cu != null ? `${fmtCu(maTot.total_projected_balance_cu)} CU` : t("uk");
+        const tr0 = `${fmtCu(maTot?.total_rate_cu_per_hour ?? 0)} CU/h`;
+        T(maT, `${tb} · ${tr0} · ${maTot?.total_sessions ?? 0} ${t("rt")}`);
+        sync(maL, aSums, (a) => a.id, () => {
+          const nm = SP(TT0), acP = PL(OK, ""), st = SP(MT), erP = PL(ER, "", 1), sl = DV(LS);
+          return [IT(RW(RL(nm, acP, erP), st), sl), nm, acP, st, erP, sl] as const;
+        }, (r, a) => {
+          T(r[1], accName(a)); L(r[2], "act"); H(r[2], !a.active);
+          H(r[4], !a.error); T(r[4], a.error ? t("e.cli_error") : "");
+          const bal = a.projected_balance_cu != null ? `${fmtCu(a.projected_balance_cu)} CU` : t("uk");
+          const rt0 = a.rate_cu_per_hour != null ? `${fmtCu(a.rate_cu_per_hour)} CU/h` : "";
+          T(r[3], [bal, rt0, `${a.session_count ?? 0} ${t("rt")}`].filter(Boolean).join(" · "));
+          const asess = a.sessions || []; H(r[5], !asess.length);
+          sync(r[5], asess, (x) => x.endpoint || x.display_name || "", () => { const sn = SP(MU), stp = BS("d-out", ""); return [RW(sn, stp), sn, stp] as const; }, (sr, x) => {
+            const ep = x.endpoint || "", orp = !!x.is_orphan, dn = x.display_name || "", k = `x:${a.id}:${ep || dn}`, ar = armed === k;
+            const reg = locRegion(x.region, x.country);
+            T(sr[1], [orp ? extLbl(x.hardware) : `${dn} (${accLbl(x.hardware)})`, reg].filter(Boolean).join(" · "));
+            D(sr[2], "a", orp ? "xrp" : "xst"); D(sr[2], "id", a.id); PE(sr[2], dn, ep);
+            sr[2].className = `${BS0} ${ar ? "d a" : "d-out"}`; L(sr[2], ar ? "cs" : "stopBill");
+          });
+        });
+      }
       const orp = ss.filter((x) => x.is_orphan), wrn = ss.filter((x) => x.guard_decision?.decision === "warn"), ps = isPs(s), arm = ss.filter((x) => x.watchdog?.armed).length, nk = t(sy ? "ld" : "uk");
       T(bN, fmtCu(u?.projected_balance_cu)); H(bU, !u); H(bS, !u?.stale); T(cs[0][2], u ? accName(actA()) : nk);
       T(rN, fmtCu(u?.rate_cu_per_hour)); H(rU, !u); T(cs[1][2], u ? (u.eta_secs != null ? `${t("et")} ${dur(u.eta_secs)}` : t("bz")) : nk);
@@ -298,37 +368,43 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
   })();
 
   const sv = (() => {
-    const flds = mkFlds([GF[0], ["mv", "min_vram_mib", NM, { min: 0, step: 1e3, placeholder: "70000" }], ...GF.slice(1), ["sn", "name", "txt", null, "an"], ["hm", "high_mem", "chk"]]);
-    const updHint = (): void => { const a = flds[0][1].value, nh = NO_HM.has(a), hm = flds[7][1] as HTMLInputElement; hm.disabled = nh; if (nh) hm.checked = false; const rt = rateTxt(a, hm.checked); T(hint, `${rt ? `${rt} · ` : ""}${t(a === "A100" ? "p1" : "pd")}`); };
+    const flds = mkFlds([GF[0], ["mv", "min_vram_mib", NM, { min: 0, step: 1e3, placeholder: "70000" }], ...GF.slice(1), ["wc0", "wait_min", NM, { min: 0, max: 240, step: 5 }], ["sn", "name", "txt", null, "an"], ["hm", "high_mem", "chk"]]);
+    const mvIn = flds[1][1] as HTMLInputElement, waitIn = flds[6][1] as HTMLInputElement, hmIn = flds[8][1] as HTMLInputElement;
+    const updHint = (): void => { const a = flds[0][1].value, nh = NO_HM.has(a); hmIn.disabled = nh; if (nh) hmIn.checked = false; const rt = rateTxt(a, hmIn.checked, posN(mvIn.value)); T(hint, `${rt ? `${rt} · ` : ""}${t(a === "A100" ? "p1" : "pd")}`); };
     const form = mkFrm(flds, updHint), hint = SP("mt"), [psEl, psR] = mkPsCard(), jL = DH(LS), emp = mkEmp("nos"), sL = DV(LS), eL = DV(LS), eC = DH("cd", R(DV(TT0), "ed"), eL);
+    const rxSel = SL({ name: "session" }), rxLang = SL({ name: "language" }, OP("python", "Python"), OP("bash", "Bash"));
+    const rxCode = E("textarea", { name: "code", placeholder: "print('hello from colab')" });
+    const rxForm = E("form", "ls", DV("g2", DV("fi", LB("se"), rxSel), DV("fi", LB("rxl"), rxLang)), DV("fi", LB("rxc"), rxCode));
+    const rxBtn = B("b p", "rx", "rxb"), crL = DV(LS), rxC = DH("cd", R(DV(TT0), "rx"), rxForm, RW(SP(), rxBtn), crL);
     const newBtn = B("b p", "tns", "ns"), newCard = DH("cd", R(DV(TT0), "ns"), form, RW(hint, B("b p", "pv", "sv")));
-    panes.sessions.append(RW(SP(), newBtn), newCard, psEl, jL, emp, sL, eC);
+    panes.sessions.append(RW(SP(), newBtn), newCard, psEl, jL, emp, sL, rxC, eC);
     return {
-      form,
+      form, rxForm, rxCode,
       r(s: ColabSnap): void {
-        const { settings, sessions: ss = [], provision_jobs: pjs = [], ended_sessions: ended = [], pending_stops: pss = [] } = s, def = settings?.defaults || {}, g = def.guard || {}, jobs = pjs.filter((j) => !j.done || j.error);
-        if (!form._d) { [def.accelerator || "G4", def.min_vram_mib || "", ...gd(g)].forEach((v, i) => (flds[i][1].value = ST(v))); (flds[7][1] as HTMLInputElement).checked = !!(def.high_mem && !NO_HM.has(def.accelerator || "")); }
+        const { settings, sessions: ss = [], provision_jobs: pjs = [], ended_sessions: ended = [], pending_stops: pss = [], code_runs: crs = [] } = s, def = settings?.defaults || {}, g = def.guard || {}, jobs = pjs.filter((j) => !j.done || j.error);
+        if (!form._d) { [def.accelerator || "G4", def.min_vram_mib || "", ...gd(g)].forEach((v, i) => (flds[i][1].value = ST(v))); waitIn.value = ST(def.wait_for_capacity_secs != null ? MR(def.wait_for_capacity_secs / 60) : 30); hmIn.checked = !!(def.high_mem && !NO_HM.has(def.accelerator || "")); }
         H(newCard, !newSessOpen); updHint(); psR(pss, ss); H(jL, !jobs.length);
         sync(jL, jobs, (j) => j.job_id, () => { const a = PL(AC, ""), b = SP(TT0), c = DV(MU), d = BS("d-out", "cv"); return [CD(RW(RL(a, b), d), c), b, c, d, a] as const; }, (r, j) => {
           PT(r[4], stL(j.error ? "failed" : "starting"), j.error ? ER : AC); T(r[1], `${j.name} (${accLbl(j.accelerator)})`); T(r[2], j.last_status || (j.error ? t("e.cli_error") : "")); D(r[3], "id", j.job_id); L(r[3], "cc"); H(r[3], j.done);
         });
         HE(emp, sL, ss.length);
         sync(sL, ss, (x) => x.endpoint || x.display_name || "", () => {
-          const nm = SP(TT0), stp = BS("d-out", ""), oc = BS("", "ou"), more = E("details", { c: "more more-s" }), sum = E("summary", null), pop = DV("more-pop");
+          const nm = SP(TT0), drvP = PL(WN, "", 1), stp = BS("d-out", ""), oc = BS("", "ou"), more = E("details", { c: "more more-s" }), sum = E("summary", null), pop = DV("more-pop");
           const bs = ["we", "", "qf", "rk"].map((a) => B("b", a)); pop.append(...bs); more.append(sum, pop);
           const dscT = SP(MT), dscId = E("code", "mn"), dsc = DV(MU, dscT, " · ", dscId);
           const mkSt = () => { const lb = SP("sess-st-lb"), vl = SP("sess-st-v"); return [DV("sess-st", lb, vl), lb, vl] as const; };
           const [uEl, uLb, uV] = mkSt(), [rEl, rLb, rV] = mkSt(), [sEl, sLb, sV] = mkSt();
-          return [CD(RW(nm, DV("rl", oc, more, stp)), dsc, DV("sess-stats", uEl, rEl, sEl)), nm, stp, oc, more, dscT, dscId, uLb, uV, rLb, rV, sLb, sV, bs[0], bs[1], bs[2], bs[3], sum] as const;
+          return [CD(RW(RL(nm, drvP), DV("rl", oc, more, stp)), dsc, DV("sess-stats", uEl, rEl, sEl)), nm, stp, oc, more, dscT, dscId, uLb, uV, rLb, rV, sLb, sV, bs[0], bs[1], bs[2], bs[3], sum, drvP] as const;
         }, (r, x) => {
-          const { display_name: dn = "", endpoint: ep = "", hardware: hw, watchdog: wd, is_orphan: orp, shape, gpu, vram_mib: vm, rate_cu_per_hour: rph, rate_measured: rm0, pending_stop: ps0, state: st0, external_name: en } = x;
+          const { display_name: dn = "", endpoint: ep = "", hardware: hw, watchdog: wd, is_orphan: orp, shape, gpu, vram_mib: vm, rate_cu_per_hour: rph, rate_measured: rm0, pending_stop: ps0, state: st0, external_name: en, region, country, drive_connected_at_epoch: drvAt } = x;
           const k = ep || dn, a = armed === `${orp ? "rp" : "st"}:${k}`, ps = ps0 || st0 === "pending_stop";
           A(r[0], "data-k", orp || ps || !wd?.armed ? WN : null); T(r[1], sName(x)); T(r[17], `${t("mr2")} ▾`);
+          H(r[18], drvAt == null); if (drvAt != null) { L(r[18], "drv"); A(r[18], "title", t("drw")); }
           D(r[2], "a", orp ? "rp" : "st"); PE(r[2], dn, ep); r[2].className = `${BS0} ${a ? "d a" : "d-out"}`; L(r[2], a ? "cs" : "stopBill");
           PE(r[3], dn, ep); L(r[3], "oc"); H(r[3], orp); H(r[4], orp);
           const shp = /high/i.test(shape || "") ? t("hm") : /standard/i.test(shape || "") ? t("std") : shape;
           const wdTxt = ps ? t("ps") : orp ? t(en ? "ec" : "bo") : wd?.armed ? (liveRem(wd) != null ? (lang === ZH ? `${dur(liveRem(wd))}后自动停止` : `${dur(liveRem(wd))} auto-stop`) : t("ar")) : t("un");
-          T(r[5], [gpu || accLbl(hw), vm ? `${MR(vm / 1024)} GB` : null, shp, wdTxt].filter(Boolean).join(" · ")); T(r[6], ep); H(r[6], !ep);
+          T(r[5], [gpu || accLbl(hw), vm ? `${MR(vm / 1024)} GB` : null, shp, locRegion(region, country), wdTxt].filter(Boolean).join(" · ")); T(r[6], ep); H(r[6], !ep);
           T(r[7], t("up")); T(r[8], (() => { const d = dur(liveUp(x)); return x.start_source === "first_seen" ? (lang === ZH ? `${d}以上` : `${d}+`) : d; })());
           T(r[9], t("br")); T(r[10], rph != null ? `${rm0 ? "" : "≈ "}${fmtCu(rph)} CU/h` : t("uk"));
           T(r[11], t("sp")); T(r[12], x.spend_cu != null ? `${x.spend_estimated ? "≈ " : ""}${fmtCu(x.spend_cu)} CU` : "—");
@@ -337,6 +413,19 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
             D(r[14], "a", wd?.armed ? "wc" : "wa"); r[14].className = `b${wd?.armed && wA ? " d a" : ""}`; r[16].className = `b${rkA ? " d a" : ""}`;
             ["e2", wd?.armed ? (wA ? "cfw" : "cw") : "aw", "fw", rkA ? "cfrk" : "rk"].forEach((lk, i) => { const btn = r[(13 + i) as 13 | 14 | 15 | 16]; PE(btn, dn, ep); L(btn, lk); });
           }
+        });
+        const named = ss.filter((x) => !x.is_orphan);
+        H(rxC, !named.length && !crs.length);
+        syncSel(rxSel, named); rxSel.disabled = rxBtn.disabled = !named.length;
+        H(crL, !crs.length);
+        if (crs.length) sync(crL, [...crs].reverse(), (c) => c.exec_id, () => {
+          const hd = SP("mn tt"), stP = SP(PL0), meta = SP(MT), cn = BS("d", "cx0"), out = E("pre", { c: "lg wb", h: 1 });
+          return [IT(RW(RL(hd, stP, meta), cn), out), hd, stP, meta, cn, out] as const;
+        }, (r, c) => {
+          T(r[1], `${c.language} · ${c.session}`);
+          PT(r[2], `${stL(c.state)}${c.exit_code != null ? ` (${c.exit_code})` : ""}`, c.state === "succeeded" ? OK : c.state === "failed" ? ER : c.state === "running" ? AC : T3);
+          T(r[3], c.output_file || ""); D(r[4], "id", c.exec_id); L(r[4], "cc"); H(r[4], c.state !== "running");
+          const body = [c.output, c.error].filter(Boolean).join("\n"); H(r[5], !body); T(r[5], body);
         });
         H(eC, !ended.length);
         if (ended.length) sync(eL, ended.slice(0, 10), (e, i) => `${e.name}:${e.ended_at_epoch}:${i}`, () => { const a = SP(TT0), b = SP(MT), c = SP(MT); return [IT(RW(RL(a, b), c)), a, b, c] as const; }, (r, { name: n, hardware: h, stop_reason: sr, duration_secs: ds0, spend_cu: sc }) => {
@@ -376,7 +465,13 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
     const hfQ = IN({ c: "f1", v: selRepo, placeholder: selRepo }), hfM = DH(LS);
     const fitR = SP(MN0), fitP = RL(), fitB = DH("hr-row", RW(fitR, fitP)), hfW = DH(LS, DV("hr"), RW(hfQ, BS("c", "hs", "sr"), BS("", "hi", "in")), hfM, fitB), fD = E("form", "fg");
     const dRt = SP(MT), tokIn = IN({ type: PW, c: "f1" }, "ht"), tokP = R(PL(OK, "", 1), "hs"), emp = mkEmp("nor"), rL = DV(LS), srcIn = IN("f1", "pl");
-    panes.deploy.append(CD(RW(RL(pN, pI), pS), pD, hfW, fD, RW(DV("rl f1", tokIn, BS("", "tk", "st"), tokP, dRt), B("b p", "dp", "dp"))), emp, rL, CD(R(DV(TT0), "ip"), RW(srcIn, BS("c", "ip", "ib"))));
+    const cplBtn = BS("", "ol", "cpl", { h: 1 }), peL = DV(LS), peC = CK0(WN, R(DV(TT0), "ple"), peL), mpL = DV(LS);
+    panes.deploy.append(
+      CD(RW(RL(pN, pI), pS), pD, hfW, fD, RW(DV("rl f1", tokIn, BS("", "tk", "st"), tokP, dRt), B("b p", "dp", "dp"))),
+      emp,
+      rL,
+      CD(RW(R(DV(TT0), "ip"), RL(BS("", "rpl", "rld"), cplBtn)), RW(srcIn, BS("c", "ip", "ib")), peC, mpL)
+    );
     let depFlds: [HTMLLabelElement, string | ColabPluginInput, HTMLSelectElement | HTMLInputElement | null][] = [], tSel: HTMLSelectElement | null = null, aSel: HTMLSelectElement | null = null, sofCk: HTMLInputElement | null = null;
     const updDep = (): void => { const ex = !!tSel?.value; if (aSel) aSel.disabled = ex; if (sofCk) sofCk.disabled = ex; T(dRt, ex ? "" : rateTxt(aSel?.value || "G4")); };
     function buildForm(mf: ColabPluginItem["manifest"]): void {
@@ -393,8 +488,11 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
     return {
       hfQ, fD, tokIn, srcIn,
       r(s: ColabSnap): void {
-        const { plugins: plgs = [], plugin_runs: runs = [], sessions: ss = [] } = s, cur = plgs.find((p) => p.manifest.id === selPlg) || plgs[0], mf = cur?.manifest;
-        if (mf) selPlg = mf.id; sync(pS, plgs, (p) => p.manifest.id, () => [OP()] as const, (r, { manifest: m }) => { r[0].value = m.id; T(r[0], loc(m.name)); });
+        const { plugins: plgs = [], plugin_runs: runs = [], sessions: ss = [], plugin_errors: pErrs = [], community_plugins_url: cUrl0 } = s;
+        const dis = new Set(s.settings?.disabled_plugins || []), pins = new Set(s.settings?.pinned_plugins || []);
+        const enabledPlgs = plgs.filter((p) => !dis.has(p.manifest.id)), selList = enabledPlgs.length ? enabledPlgs : plgs;
+        const cur = selList.find((p) => p.manifest.id === selPlg) || selList[0], mf = cur?.manifest;
+        if (mf) selPlg = mf.id; sync(pS, selList, (p) => p.manifest.id, () => [OP()] as const, (r, { manifest: m }) => { r[0].value = m.id; T(r[0], loc(m.name)); });
         if (mf) pS.value = mf.id; T(pN, mf ? loc(mf.name) : t("t.deploy")); T(pI, mf ? mf.id : ""); H(pI, !mf); T(pD, mf ? loc(mf.description) : "");
         H(hfW, mf?.id !== LL); H(hfM, !hfModels.length);
         if (hfModels.length) sync(hfM, hfModels.slice(0, 5), (m) => m.id, () => { const a = SP("mn el"), b = SP(MT), c = BS("", "pr"); return [IT(RW(a, RL(b, c))), a, b, c] as const; }, (r, { id, downloads: dl }) => { T(r[1], id); T(r[2], `↓${dl.toLocaleString()}`); D(r[3], "v", id); L(r[3], "in"); });
@@ -405,21 +503,37 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
         updDep(); H(tokP, !s.hf_token_set); HE(emp, rL, runs.length);
         sync(rL, runs, (r) => r.run_id, () => {
           const id = SP("tt mn"), se = SP(MT), st = SP(PL0), cn = BS("d", "cr"), sb = BS("d", "st"), bar = E("i"), mg = DV(MU), eps = DH(LS), lg = E("pre", { c: "lg wb", h: 1 });
-          return [CD(RW(RL(id, se, st), RL(sb, cn)), DV("pg", bar), mg, eps, lg), id, se, st, cn, bar, mg, eps, lg, sb] as const;
-        }, (r, { run_id: rid, state: st = "", stage, progress: prg, session: ses, endpoint: ep, plugin_id: pid, message: msg, endpoints: eps, log_tail: lgs, created }) => {
-          const pct = MX(0, MN(100, MR((prg ?? (st === "ready" ? 1 : 0.15)) * 100))), liveS = created && ep ? ss.find((z) => z.endpoint === ep) : null;
+          const drH = SP(TT0), drW = DV(MU), drOpen = BS("c", "ol"), drOk = BS("p", "cdv"), drBox = DH("bnr", RW(drH, RL(drOpen, drOk)), drW);
+          K(drBox, WN);
+          return [CD(RW(RL(id, se, st), RL(sb, cn)), DV("pg", bar), mg, drBox, eps, lg), id, se, st, cn, bar, mg, eps, lg, sb, drBox, drOpen, drOk, drH, drW] as const;
+        }, (r, { run_id: rid, state: st = "", stage, progress: prg, session: ses, endpoint: ep, plugin_id: pid, message: msg, endpoints: eps, log_tail: lgs, created, drive_consent_url: drUrl }) => {
+          const pct = MX(0, MN(100, MR((prg ?? (st === "ready" || st === "succeeded" ? 1 : 0.15)) * 100))), liveS = created && ep ? ss.find((z) => z.endpoint === ep) : null;
           const stgLbl = stage === "tunnel" ? t("tu") : stage ? loc(plgs.find((p) => p.manifest.id === pid)?.manifest.stages?.find((z) => z.id === stage)?.label) || stage : "";
-          T(r[1], pid); T(r[2], ses); PT(r[3], `${stL(st)}${stgLbl ? ` · ${stgLbl}` : ""}`, st === "ready" ? OK : st === "failed" ? ER : AC);
+          T(r[1], pid); T(r[2], ses); PT(r[3], `${stL(st)}${stgLbl ? ` · ${stgLbl}` : ""}`, st === "ready" || st === "succeeded" ? OK : st === "failed" ? ER : AC);
           D(r[4], "id", rid); L(r[4], st === "ready" ? "stp" : "cc"); H(r[4], !["running", "ready", "cancel_failed"].includes(st));
           const showSb = !!(liveS && (st === "failed" || st === "cancel_failed")); H(r[9], !showSb);
           if (showSb) { PE(r[9], liveS.display_name, liveS.endpoint); TG(r[9], "a", armed === `st:${liveS.endpoint}`); L(r[9], "cs"); }
           r[5].style.width = `${pct}%`; T(r[6], msg);
+          H(r[10], !drUrl); if (drUrl) { L(r[13], "drh"); L(r[14], "drw"); D(r[11], "url", drUrl); L(r[11], "drl"); PE(r[12], ses, ep); L(r[12], "drc"); }
           const live = (eps || []).filter((e): e is Required<Pick<ColabPluginEndpoint, "local_url">> & ColabPluginEndpoint => Boolean(e.local_url)); H(r[7], !live.length);
           sync(r[7], live, (e) => `${e.local_url}${e.path || ""}`, () => { const a = SP("mn el"), b = BS("c", "ol"), c = BS("", "cp"), d = BS("", "cp"); return [IT(RW(a, DV("rl ag", b, c, d))), a, b, c, d] as const; }, (er, { local_url: lu, path: pt = "", kind }) => {
             const f = `${lu}${pt === "/" ? "" : pt}`, cUrl = kind === "openai" && pt === "/v1" ? `${lu}/v1/models` : f;
             T(er[1], f); D(er[2], "url", lu); L(er[2], "ou"); D(er[3], "v", f); L(er[3], "cu"); D(er[4], "v", `curl -sS '${cUrl.replace(/'/g, "'\\''")}'`); L(er[4], "cr");
           });
           const logs = (lgs || []).join("\n"); H(r[8], !logs); T(r[8], logs);
+        });
+        H(cplBtn, !cUrl0); if (cUrl0) D(cplBtn, "url", cUrl0);
+        H(peC, !pErrs.length);
+        if (pErrs.length) sync(peL, pErrs, (e) => e.dir, () => { const a = SP("mn tt"), b = SP(MU); return [IT(RW(a, b)), a, b] as const; }, (r, e) => { T(r[1], e.dir); T(r[2], e.message); });
+        sync(mpL, plgs, (p) => p.manifest.id, () => {
+          const nm = SP(TT0), idP = PL(IN0, ""), enB = BS("", "tgd"), pinB = BS("", "tgp"), rmB = BS("d", "rmp");
+          return [IT(RW(RL(nm, idP), RL(enB, pinB, rmB))), nm, idP, enB, pinB, rmB] as const;
+        }, (r, p) => {
+          const pid = p.manifest.id, isDis = dis.has(pid), isPin = pins.has(pid);
+          T(r[1], loc(p.manifest.name) || pid); T(r[2], pid);
+          D(r[3], "id", pid); L(r[3], isDis ? "ds0" : "en0"); r[3].className = `${BS0} ${isDis ? "" : "c"}`;
+          D(r[4], "id", pid); L(r[4], isPin ? "pin" : "upn"); r[4].className = `${BS0} ${isPin ? "c" : ""}`;
+          D(r[5], "id", pid); L(r[5], "rmp"); H(r[5], !!p.bundled);
         });
       },
     };
@@ -429,8 +543,8 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
     const bmP = SP(PL0), bD = B("b", "bm", "sd", { "data-v": "mock" }), bR = B("b", "bm", "rl", { "data-v": "real" });
     const aL = DV(LS), swT = DV(TT0), swB = DV(LS), swC = DH("hr-row", swT, swB, DV("rl ag", BS("p", "swc", "cfs"), BS("", "swx", "cc")));
     const aId = IN(null, "ai"), aLb = IN(null, "al"), aEm = IN({ c: "ae", placeholder: "user@example.com" });
-    const flds = mkFlds([...GF, ["mc", KMC, NM, { min: 1, max: 8 }], ["p2", KPA, NM, { min: 10, max: 600, step: 5 }], ["p3", KPI, NM, { min: 30, max: 3600, step: 30 }]]), form = mkFrm(flds);
-    const sP = SP("mt mn el"), sCp = BS("", "cp", "cu"), lAdc = SP(), [d1, d2, d3] = S3(3, PL0), d4 = SP("mt mn el");
+    const flds = mkFlds([...GF, ["wc0", "wait_min", NM, { min: 0, max: 240, step: 5 }], ["mc", KMC, NM, { min: 1, max: 8 }], ["p2", KPA, NM, { min: 10, max: 600, step: 5 }], ["p3", KPI, NM, { min: 30, max: 3600, step: 30 }]]), form = mkFrm(flds);
+    const sP = SP("mt mn el"), sCp = BS("", "cp", "cu"), lAdc = SP(), [d1, d2, d3] = S3(3, PL0), d1v = PL(WN, "", 1), d4 = SP("mt mn el"), dUn = DH("mu"), dHintTx = E("code", "mn el"), dHintCp = BS("", "cp", "cu"), dHint = DH("hr-row", RW(dHintTx, dHintCp));
     const thBtns = THS.map((v, i) => B("", "th", `th${i}`, { type: "button", role: "radio", "data-v": v }));
     const syncTh = (): void => syncRadioGroup(thBtns, (b) => b.dataset.v === themePref);
     let thRow: HTMLElement | null = null;
@@ -446,7 +560,7 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
       thRow = RW(R(E("span", { c: "kl", id: "cb-th-lb" }), "th"), thGrp);
     }
     panes.settings.append(
-      DV("g2", CD(RW(R(SP(TT0), "bm"), bmP), DV("rl ag", bD, bR)), CD(R(DV(TT0), "dc"), DV("g2 mu", RL("Colab CLI:", d1), RL(lAdc, d2), RL(R(SP(), "sk"), d3), RL(R(SP(), "pt"), d4)))),
+      DV("g2", CD(RW(R(SP(TT0), "bm"), bmP), DV("rl ag", bD, bR)), CD(R(DV(TT0), "dc"), DV("g2 mu", RL("Colab CLI:", d1, d1v), RL(lAdc, d2), RL(R(SP(), "sk"), d3), RL(R(SP(), "pt"), d4)), dUn, dHint)),
       CD(R(DV(TT0), "acc"), R(DV(MU), "sww"), aL, swC, DV("af", aId, aLb, aEm, BS("c", "ad", "aa"))),
       CD(R(DV(TT0), "df"), ...(thRow ? [thRow] : []), form, RW(RL(R(SP("mt"), "fl"), sP, sCp), B("b p", "sv", "ss")))
     );
@@ -472,11 +586,15 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
           T(swT, `${t("si")} → ${swPrev.id}`);
           sync(swB, rows, (x) => x[0], () => { const a = SP(MU), b = SP(PL0); return [RW(a, b), a, b] as const; }, (r, x) => { T(r[1], x[0]); PT(r[2], x[1], x[2]); });
         }
-        if (!form._d) [def.accelerator || "G4", ...gd(g), def[KMC] ?? 2, def[KPA] ?? 30, def[KPI] ?? 300].forEach((v, i) => (flds[i][1].value = ST(v)));
+        if (!form._d) [def.accelerator || "G4", ...gd(g), def.wait_for_capacity_secs != null ? MR(def.wait_for_capacity_secs / 60) : 30, def[KMC] ?? 2, def[KPA] ?? 30, def[KPI] ?? 300].forEach((v, i) => (flds[i][1].value = ST(v)));
         T(sP, spath); D(sCp, "v", spath); H(sCp, !spath); T(lAdc, `${t("gs")}:`);
         PT(d1, env.colab_found ? (env.colab_version || t("gi")) : t("mg"), env.colab_found ? OK : ER);
+        H(d1v, env.colab_version_ok !== false); if (env.colab_version_ok === false) PK(d1v, "vold", WN);
         PK(d2, env.adc_file_present ? "pr" : "nf", env.adc_file_present ? OK : WN);
         PK(d3, env.ssh_key_ready ? "gi" : "ar0", env.ssh_key_ready ? OK : WN); T(d4, env.colab_path || "—");
+        const uc = env.unadopted_cli_sessions || 0; H(dUn, !uc); if (uc) T(dUn, t("ucli", { n: uc }));
+        const hintCmd = (!env.colab_found || env.colab_version_ok === false) ? env.install_hint : !env.adc_file_present ? env.login_hint : "";
+        H(dHint, !hintCmd); if (hintCmd) { T(dHintTx, hintCmd); D(dHintCp, "v", hintCmd); }
       },
     };
   })();
@@ -520,7 +638,7 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
   function schedulePoll(): void {
     if (embedded || destroyed) return;
     if (pollT !== null) { CT(pollT); pollT = null; }
-    const a = (snap?.sessions?.length || 0) > 0 || (snap?.provision_jobs || []).some((j) => !j.done) || (snap?.plugin_runs || []).some((r) => r.state === "running") || !!snap?.syncing;
+    const a = (snap?.sessions?.length || 0) > 0 || (snap?.provision_jobs || []).some((j) => !j.done) || (snap?.plugin_runs || []).some((r) => r.state === "running") || (snap?.code_runs || []).some((r) => r.state === "running") || !!snap?.syncing;
     delayMs = adaptPollDelay(a ? 4e3 : 12e3, ewmaRttMs, down, failCount);
     renderHeader();
     if (canSchedulePoll(connOk, down, auto, hid(), emb())) pollT = setTimeout(() => { void poll(false); }, delayMs);
@@ -603,12 +721,43 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
       case "th": themeLocked = true; themePref = parseTh(v); host.onThemeChange?.(themePref); setv.syncTh(); renderAll(); if (hst()) void A1(TK, "update", { patch: { theme: themePref } }); return;
       case "crg": chartIdx = +v; if (snap) ov(snap); return;
       case "gt": tab = (v as TabId) || TABS[0]; return renderAll();
+      case "gp0": if (id) selPlg = id; tab = "deploy"; return renderAll();
       case "ng0": newSessOpen = true; tab = "sessions"; return renderAll();
       case "tns": newSessOpen = !newSessOpen; return renderAll();
       case "ol": return openLink(url);
       case "cp": if (host.copyText) void host.copyText(v || "", t("cp")); else { try { await navigator.clipboard.writeText(v || ""); flash(t("cp")); } catch { flash(v || ""); } } return;
       case "qf": tab = "tunnels"; renderAll(); if (name) tv.sel.value = name; return;
-      case "pv": { const f = formObj(sv.form); if (!chkN(f, [...NK, "min_vram_mib"])) return showBnr(t("bn"), ER); if (await A1(TS, "provision", P({ name: ST(f.name ?? "").trim() || null, high_mem: !!f.high_mem, min_vram_mib: posN(f.min_vram_mib), ...gArgs(f) }), t("wk"))) sv.form._d = 0; return; }
+      case "xst": armRun(`x:${id}:${ep || name}`, () => A1(TS, "stop", OA({ session: name, account_id: id, cross_account: true }, ep ? { endpoint: ep } : {}, snap?.backend_mode ? { expected_backend_mode: snap.backend_mode } : {}), t("wk"))); return;
+      case "xrp": armRun(`x:${id}:${ep}`, () => A1(TS, "reap_orphan", OA({ endpoint: ep, account_id: id, cross_account: true }, snap?.backend_mode ? { expected_backend_mode: snap.backend_mode } : {}), t("wk"))); return;
+      case "pv": {
+        const f = formObj(sv.form);
+        if (!chkN(f, [...NK, "min_vram_mib", "wait_min"])) return showBnr(t("bn"), ER);
+        const wm = optN(f.wait_min);
+        if (await A1(TS, "provision", P({ name: ST(f.name ?? "").trim() || null, high_mem: !!f.high_mem, min_vram_mib: posN(f.min_vram_mib), wait_for_capacity_secs: wm != null ? MX(0, MN(14400, MR(wm * 60))) : null, ...gArgs(f) }), t("wk"))) sv.form._d = 0;
+        return;
+      }
+      case "rx": {
+        const f = formObj(sv.rxForm), code = ST(f.code ?? "");
+        if (!f.session || !code.trim()) return;
+        if (await A1(TS, "exec", P({ session: f.session, language: f.language || "python", code }), t("wk"))) sv.rxCode.value = "";
+        return;
+      }
+      case "cx0": void A1(TS, "cancel_exec", P({ exec_id: id }), t("dn")); return;
+      case "cdv": void A1(TP, "confirm_drive", P({ session: name }, ds), t("dn")); return;
+      case "rpl": void A1(TP, "reload", {}, t("dn")); return;
+      case "rmp": void A1(TP, "remove", { plugin_id: id }, t("rm")); return;
+      case "tgd": {
+        const cur = new Set(snap?.settings?.disabled_plugins || []);
+        if (cur.has(id)) cur.delete(id); else cur.add(id);
+        void A1(TK, "update", { patch: { disabled_plugins: [...cur] } }, t(OK));
+        return;
+      }
+      case "tgp": {
+        const cur = new Set(snap?.settings?.pinned_plugins || []);
+        if (cur.has(id)) cur.delete(id); else cur.add(id);
+        void A1(TK, "update", { patch: { pinned_plugins: [...cur] } }, t(OK));
+        return;
+      }
       case "ou": { const d = await A1(TS, "url", P({ session: name }, ds)); if (d?.url) openLink(d.url); return; }
       case "ot": { const f = formObj(tv.form), lp = optN(f.local_port), rp = optN(f.remote_port); if (!okP(lp, 1024) || !okP(rp, 1) || rp === 8080) return showBnr(t("pe"), ER); void A1(TT, "open", P({ session: f.session, local_port: lp, remote_port: rp, health_path: ST(f.health_path ?? "").trim() || null }), t("dn")); return; }
       case "hs": { selRepo = dv.hfQ.value.trim(); const d = await A1(TP, "search_hf", { query: selRepo }); if (d?.models && snap) { hfModels = d.models; dv.r(snap); } return; }
@@ -622,9 +771,12 @@ export function mountColabView(root: HTMLElement, host: ColabHostAdapter): Colab
       case "swc": if (!swPrev) return; { const tid = swPrev.id; swPrev = null; void A1(TA, "switch", { account_id: tid, confirm: true }, t("dn")); return; }
       case "ad": { const aid = setv.aId.value.trim(); if (!aid) return; if (await A1(TA, "add", { account_id: aid, label: setv.aLb.value.trim() || aid, email: setv.aEm.value.trim() || null, auth_mode: "oauth2" }, t(OK))) setv.aId.value = setv.aLb.value = setv.aEm.value = ""; return; }
       case "sv": {
-        const f = formObj(setv.form), mc = optN(f[KMC]), paS = optN(f[KPA]), piS = optN(f[KPI]);
-        if (!chkN(f, NK)) return showBnr(t("bn"), ER); if (mc != null && (!NI(mc) || mc < 1 || mc > 8)) return showBnr(t("bc"), ER);
-        const patch: Record<string, unknown> = { ...gArgs(f), [KMC]: mc || 2 }; if (paS != null) patch[KPA] = MX(10, MN(600, MR(paS))); if (piS != null) patch[KPI] = MX(30, MN(3600, MR(piS)));
+        const f = formObj(setv.form), mc = optN(f[KMC]), paS = optN(f[KPA]), piS = optN(f[KPI]), wm = optN(f.wait_min);
+        if (!chkN(f, [...NK, "wait_min"])) return showBnr(t("bn"), ER); if (mc != null && (!NI(mc) || mc < 1 || mc > 8)) return showBnr(t("bc"), ER);
+        const patch: Record<string, unknown> = { ...gArgs(f), [KMC]: mc || 2 };
+        if (wm != null) patch.wait_for_capacity_secs = MX(0, MN(14400, MR(wm * 60)));
+        if (paS != null) patch[KPA] = MX(10, MN(600, MR(paS)));
+        if (piS != null) patch[KPI] = MX(30, MN(3600, MR(piS)));
         if (await A1(TK, "update", { patch }, t(OK))) setv.form._d = 0;
       }
     }

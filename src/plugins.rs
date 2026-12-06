@@ -21,7 +21,10 @@ use std::path::{Path, PathBuf};
 mod git;
 mod vm;
 pub(crate) use vm::vm_run_alive;
-pub use vm::{cancel_vm_run, launch_detached, poll_vm_run, PluginRunInfo, RunEndpointInfo};
+pub use vm::{
+    cancel_vm_run, launch_detached, poll_vm_run, poll_vm_run_with_policy, PluginRunInfo,
+    RunEndpointInfo,
+};
 
 pub fn validate_git_remote(url: &str) -> Result<()> {
     git::parse_git_remote(url).map(|_| ())
@@ -33,6 +36,9 @@ pub const MAX_SCRIPT_BYTES: u64 = 512 * 1024;
 
 // Retain the terminator so the release scan sees this as a standalone capability.
 const HF_TOKEN_CAPABILITY: &std::ffi::CStr = c"hf_token";
+const DRIVE_CAPABILITY: &str = "drive";
+pub const BUNDLED_PLUGIN_IDS: &[&str] = &["llama-cpp", "notebook-job"];
+pub const COMMUNITY_PLUGINS_URL: &str = "https://github.com/scarletkc/colab-playground#plugins";
 
 pub type PluginInputs = (Vec<(String, String)>, Vec<String>);
 
@@ -47,6 +53,8 @@ pub struct RunStatus {
 
 const BUNDLED_LLAMA_TOML: &str = include_str!("../assets/plugins/llama-cpp/plugin.toml");
 const BUNDLED_LLAMA_WORKER: &str = include_str!("../assets/plugins/llama-cpp/worker.py");
+const BUNDLED_NOTEBOOK_TOML: &str = include_str!("../assets/plugins/notebook-job/plugin.toml");
+const BUNDLED_NOTEBOOK_WORKER: &str = include_str!("../assets/plugins/notebook-job/worker.py");
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -242,7 +250,7 @@ impl PluginManifest {
             return Err(Error::invalid("name.en", "English name is mandatory"));
         }
         for cap in &self.needs {
-            if cap.as_bytes() != HF_TOKEN_CAPABILITY.to_bytes() {
+            if cap.as_bytes() != HF_TOKEN_CAPABILITY.to_bytes() && cap != DRIVE_CAPABILITY {
                 return Err(Error::invalid(
                     "needs",
                     format!("unknown capability {cap:?}"),
@@ -441,6 +449,10 @@ impl PluginManifest {
         Ok((env, secrets))
     }
 
+    pub fn needs_drive(&self) -> bool {
+        self.needs.iter().any(|cap| cap == DRIVE_CAPABILITY)
+    }
+
     pub fn resolve_endpoint_port(
         &self,
         ep: &EndpointSpec,
@@ -499,6 +511,18 @@ pub fn validate_plugin_id(id: &str) -> Result<()> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginLoadError {
+    pub dir: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PluginCatalog {
+    pub plugins: Vec<InstalledPlugin>,
+    pub errors: Vec<PluginLoadError>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PluginStore {
     plugins_dir: PathBuf,
@@ -511,31 +535,112 @@ impl PluginStore {
         }
     }
 
-    pub fn list(&self) -> Vec<InstalledPlugin> {
+    pub fn dir(&self) -> &Path {
+        &self.plugins_dir
+    }
+
+    /// Lightweight fingerprint of the user plugin directory so hot-reload detects edits.
+    pub fn fingerprint(&self) -> Vec<(String, i128, u64)> {
         let mut out = Vec::new();
-        if let Ok(m) = PluginManifest::parse_and_validate(BUNDLED_LLAMA_TOML) {
-            out.push(InstalledPlugin {
-                manifest: m,
-                bundled: true,
-                script_content: BUNDLED_LLAMA_WORKER.to_owned(),
-            });
+        let Ok(root) = self.canonical_root() else {
+            return out;
+        };
+        let Ok(entries) = fs::read_dir(&root) else {
+            return out;
+        };
+        let mut names: Vec<_> = entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            let dir = root.join(&name);
+            for file in ["plugin.toml", "worker.py", "worker.sh"] {
+                let p = dir.join(file);
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    let mt = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos() as i128);
+                    out.push((format!("{name}/{file}"), mt, meta.len()));
+                }
+            }
+            if let Ok(meta) = fs::symlink_metadata(&dir) {
+                let mt = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos() as i128);
+                out.push((name, mt, 0));
+            }
+        }
+        out
+    }
+
+    pub fn scan(&self) -> PluginCatalog {
+        let mut plugins = Vec::new();
+        let mut errors = Vec::new();
+        for (toml_src, worker_src) in [
+            (BUNDLED_LLAMA_TOML, BUNDLED_LLAMA_WORKER),
+            (BUNDLED_NOTEBOOK_TOML, BUNDLED_NOTEBOOK_WORKER),
+        ] {
+            if let Ok(m) = PluginManifest::parse_and_validate(toml_src) {
+                plugins.push(InstalledPlugin {
+                    manifest: m,
+                    bundled: true,
+                    script_content: worker_src.to_owned(),
+                });
+            }
         }
         if let Ok(entries) = self.canonical_root().and_then(|p| Ok(fs::read_dir(p)?)) {
-            for entry in entries.flatten() {
+            let mut dirs: Vec<_> = entries.flatten().collect();
+            dirs.sort_by_key(|e| e.file_name());
+            for entry in dirs {
                 let dir = entry.path();
+                let dir_name = entry.file_name().to_string_lossy().into_owned();
+                if dir_name.starts_with('.') {
+                    continue;
+                }
                 if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     continue;
                 }
-                if let Ok(plugin) = load_plugin_from_dir(&dir) {
-                    if entry.file_name() == plugin.manifest.id.as_str()
-                        && !out.iter().any(|p| p.manifest.id == plugin.manifest.id)
-                    {
-                        out.push(plugin);
+                match load_plugin_from_dir(&dir) {
+                    Ok(plugin) => {
+                        if dir_name != plugin.manifest.id {
+                            errors.push(PluginLoadError {
+                                dir: dir_name,
+                                message: format!(
+                                    "directory name does not match manifest id {:?}",
+                                    plugin.manifest.id
+                                ),
+                            });
+                        } else if plugins.iter().any(|p| p.manifest.id == plugin.manifest.id) {
+                            errors.push(PluginLoadError {
+                                dir: dir_name,
+                                message: format!(
+                                    "plugin id {:?} conflicts with a bundled or already loaded plugin",
+                                    plugin.manifest.id
+                                ),
+                            });
+                        } else {
+                            plugins.push(plugin);
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(PluginLoadError {
+                            dir: dir_name,
+                            message: err.message,
+                        });
                     }
                 }
             }
         }
-        out
+        PluginCatalog { plugins, errors }
+    }
+
+    pub fn list(&self) -> Vec<InstalledPlugin> {
+        self.scan().plugins
     }
 
     pub fn get(&self, id: &str) -> Option<InstalledPlugin> {
@@ -546,10 +651,13 @@ impl PluginStore {
     /// Install a user plugin from a local folder (validating manifest, rejecting symlinks & bundled ID overrides).
     pub fn install_from_dir(&self, source: &Path) -> Result<InstalledPlugin> {
         let plugin = load_plugin_from_dir(source)?;
-        if plugin.manifest.id == "llama-cpp" {
+        if BUNDLED_PLUGIN_IDS.contains(&plugin.manifest.id.as_str()) {
             return Err(Error::invalid(
                 "id",
-                "bundled plugin 'llama-cpp' cannot be overwritten",
+                format!(
+                    "bundled plugin '{}' cannot be overwritten",
+                    plugin.manifest.id
+                ),
             ));
         }
         if let Some(data_dir) = self.plugins_dir.parent() {
@@ -621,7 +729,7 @@ impl PluginStore {
 
     pub fn remove(&self, id: &str) -> Result<bool> {
         validate_plugin_id(id)?;
-        if id == "llama-cpp" {
+        if BUNDLED_PLUGIN_IDS.contains(&id) {
             return Err(Error::invalid(
                 "plugin_id",
                 "bundled plugin cannot be removed",
@@ -895,10 +1003,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("colab-mcp-plg-{}", std::process::id()));
         let store = PluginStore::new(&dir);
         let list = store.list();
-        assert_eq!(list.len(), 1);
-        let llama = &list[0];
-        assert_eq!(llama.manifest.id, "llama-cpp");
+        assert_eq!(list.len(), 2);
+        let llama = list
+            .iter()
+            .find(|p| p.manifest.id == "llama-cpp")
+            .expect("bundled llama-cpp");
         assert!(llama.bundled);
+        let nb = list
+            .iter()
+            .find(|p| p.manifest.id == "notebook-job")
+            .expect("bundled notebook-job");
+        assert!(nb.bundled);
 
         let mut vals = BTreeMap::new();
         vals.insert(

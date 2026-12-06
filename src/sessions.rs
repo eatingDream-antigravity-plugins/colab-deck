@@ -169,6 +169,10 @@ pub struct TrackedSession {
     pub high_mem: bool,
     pub gpu: Option<String>,
     pub vram_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_connected_at: Option<u64>,
     pub policy: GuardPolicy,
     pub spend: SpendMeterState,
     pub watchdog: Option<WatchdogState>,
@@ -200,8 +204,11 @@ impl TrackedSession {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LedgerData {
     pub sessions: Vec<TrackedSession>,
-    /// Last measured hardware burn rate keyed by `<ACC>:<high_mem>`.
+    /// Last measured hardware burn rate keyed by `<ACC>:<high_mem>` (or `<ACC>:<high_mem>:<vram_gib>`).
     pub hardware_rates: BTreeMap<String, f64>,
+    /// Unix timestamp when each key in `hardware_rates` was last measured.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hardware_rate_recorded_at: BTreeMap<String, u64>,
     #[serde(default)]
     pub generation: u64,
     #[serde(default)]
@@ -230,12 +237,27 @@ pub(crate) struct DeployRunLease {
     pub(crate) metadata: Option<DeployRunMetadata>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PersistedRunEndpoint {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) kind: String,
+    pub(crate) remote_port: u16,
+    pub(crate) path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) health: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DeployRunMetadata {
     pub(crate) session: String,
     pub(crate) plugin_id: String,
     pub(crate) created: bool,
     pub(crate) started_at_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) endpoints: Vec<PersistedRunEndpoint>,
+    #[serde(default)]
+    pub(crate) had_secrets: bool,
 }
 
 impl LedgerData {
@@ -247,12 +269,10 @@ impl LedgerData {
             (Accelerator::T4, false) => "T4:std",
             (Accelerator::T4, true) => "T4:hi",
             (Accelerator::L4, _) => "L4:std",
-            (Accelerator::G4, false) => "G4:std",
-            (Accelerator::G4, true) => "G4:hi",
+            (Accelerator::G4, _) => "G4:std",
             (Accelerator::A100, false) => "A100:std",
             (Accelerator::A100, true) => "A100:hi",
-            (Accelerator::H100, false) => "H100:std",
-            (Accelerator::H100, true) => "H100:hi",
+            (Accelerator::H100, _) => "H100:std",
             (Accelerator::TpuV5e1, _) => "V5E1:std",
             (Accelerator::TpuV6e1, _) => "V6E1:std",
         }
@@ -260,6 +280,29 @@ impl LedgerData {
 
     pub fn hw_key(acc: Accelerator, high_mem: bool) -> String {
         Self::hw_key_str(acc, high_mem).to_owned()
+    }
+
+    /// Bucket a probed GPU VRAM MiB value to the nearest advertised tier for multi-size GPUs (e.g. A100 40/80 GB).
+    pub fn vram_gib_bucket(acc: Accelerator, vram_mib: Option<u32>) -> Option<u32> {
+        let choices = acc.vram_choices_gib();
+        if choices.len() < 2 {
+            return None;
+        }
+        let mib = vram_mib?;
+        let gib = (mib as f64 / 1024.0).round() as u32;
+        choices
+            .iter()
+            .copied()
+            .min_by_key(|&tier| tier.abs_diff(gib))
+            .filter(|&tier| tier.abs_diff(gib) <= 12)
+    }
+
+    pub fn hw_key_with_vram(acc: Accelerator, high_mem: bool, vram_gib: Option<u32>) -> String {
+        let base = Self::hw_key_str(acc, high_mem);
+        match vram_gib {
+            Some(gib) if acc.vram_choices_gib().len() >= 2 => format!("{base}:{gib}"),
+            _ => base.to_owned(),
+        }
     }
 
     pub fn active_for_account(&self, account_id: &str) -> Vec<&TrackedSession> {
@@ -410,6 +453,9 @@ impl LedgerData {
                     s.generation = self.generation;
                     s.endpoint = Some(found.endpoint.clone());
                 }
+                if s.region.is_none() && found.region.is_some() {
+                    s.region = found.region.clone();
+                }
             } else if s.pending_stop.is_none()
                 && s.endpoint.is_some()
                 && now.saturating_sub(s.spend.started_at_secs) >= 15
@@ -455,6 +501,8 @@ impl LedgerData {
                     plugin_id: "unknown".into(),
                     created: false,
                     started_at_secs: lease.registered_at_secs,
+                    endpoints: Vec::new(),
+                    had_secrets: false,
                 });
             }
         }
@@ -536,6 +584,8 @@ impl SessionLedger {
         struct MergedLedger<'a> {
             sessions: &'a [TrackedSession],
             hardware_rates: &'a BTreeMap<String, f64>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            hardware_rate_recorded_at: &'a BTreeMap<String, u64>,
             generation: u64,
             observed_unmanaged: BTreeMap<&'a str, &'a ObservedUnmanaged>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -578,6 +628,7 @@ impl SessionLedger {
         let merged = MergedLedger {
             sessions: &data.sessions,
             hardware_rates: &data.hardware_rates,
+            hardware_rate_recorded_at: &data.hardware_rate_recorded_at,
             generation: data.generation.max(current.generation),
             observed_unmanaged: observed,
             rate_attribution: attribution,

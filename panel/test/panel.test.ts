@@ -188,6 +188,12 @@ test("packed panel.html passes Panel Kit Lucid Indigo invariants and security/UX
       viewSrc.includes("onHide(); void poll(true);"),
     "visibilitychange visible must preserve down/failCount until poll(true) succeeds and trigger immediate fresh poll"
   );
+  assert.ok(viewSrc.includes('NO_HM = new Set(["L4", "G4", "H100", "V5E1", "V6E1"])'), "G4 and H100 must be excluded from high_mem");
+  assert.ok(viewSrc.includes("wait_for_capacity_secs"), "panel must wire wait_for_capacity_secs");
+  assert.ok(viewSrc.includes("cross_account: true"), "multi-account overview must wire cross_account stop");
+  assert.ok(viewSrc.includes("confirm_drive"), "panel must wire explicit Drive consent confirmation");
+  assert.ok(viewSrc.includes("disabled_plugins") && viewSrc.includes("pinned_plugins"), "panel must wire plugin disable & pin toggles");
+  assert.ok(viewSrc.includes("code_runs") && viewSrc.includes('"exec"') && viewSrc.includes('"cancel_exec"'), "panel must wire detached code execution");
 });
 
 test("localStorage SWR hydration compacts history, strips hf_token, and overrides stale SSR boot", () => {

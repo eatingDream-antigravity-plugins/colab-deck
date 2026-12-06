@@ -5,12 +5,9 @@ This project incorporates and adapts portions of the following third-party open-
 ## `scarletkc/colab-playground`
 
 - **Repository**: <https://github.com/scarletkc/colab-playground>
-- **Upstream Commit**: `6aa3f8b04c4e79bb086d071cd2929d38df652bf7`
 - **Copyright**: Copyright (c) 2026 ScarletKc
 - **License**: MIT License
-- **Adapted / Reused Files**:
-  - `assets/watchdog.py` (adapted from `crates/core/assets/watchdog.py`)
-  - `assets/plugins/llama-cpp/plugin.toml` (manifest schema and defaults adapted from `colab-playground` plugin manifest conventions)
+- **Attribution Scope**: Project-level reference. Colab Deck references, incorporates, and adapts MIT-licensed designs, conventions, and components from `scarletkc/colab-playground` across its runtime management, VM helpers, bundled plugins, and operator workflows.
 
 ```text
 MIT License

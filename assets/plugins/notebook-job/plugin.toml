@@ -1,0 +1,115 @@
+api = 1
+id = "notebook-job"
+version = "0.1.0"
+# No `needs = ["hf_token"]`: notebook cells run as root on the VM and could read
+# environment tokens. Provide a per-run token explicitly via the `hf_token` input
+# only for notebooks you trust.
+
+[name]
+en = "Run a notebook"
+zh-CN = "运行笔记本"
+zh-TW = "執行筆記本"
+ja = "ノートブックを実行"
+ko = "노트북 실행"
+
+[description]
+en = "Run a Jupyter or Colab notebook from a link, top to bottom, without keeping a browser tab open. Follow cell logs live, then open or download the executed notebook and /content/outputs through a local forwarded port."
+zh-CN = "按链接从头到尾运行 Jupyter 或 Colab 笔记本，无需保持浏览器标签页打开。实时查看输出日志，结束后通过本地转发端口打开或下载执行后的笔记本与 /content/outputs 中的文件。"
+zh-TW = "依連結從頭到尾執行 Jupyter 或 Colab 筆記本，無需保持瀏覽器分頁開啟。即時查看輸出日誌，結束後透過本地轉送連接埠開啟或下載執行後的筆記本與 /content/outputs 中的檔案。"
+ja = "リンク先の Jupyter / Colab ノートブックをブラウザーのタブを開かずに最後まで実行し、出力をリアルタイムで確認できます。完了後はローカル転送ポートから実行済みノートブックと /content/outputs を開けます。"
+ko = "링크로 지정한 Jupyter 또는 Colab 노트북을 브라우저 탭 없이 처음부터 끝까지 실행하고 출력 로그를 실시간 확인합니다. 완료 후 로컬 포트로 실행된 노트북과 /content/outputs 파일을 내려받을 수 있습니다."
+
+[provision]
+accelerator = "T4"
+min_vram_mib = 0
+high_mem = false
+
+[[inputs]]
+id = "notebook"
+type = "text"
+required = true
+[inputs.label]
+en = "Notebook link"
+zh-CN = "笔记本链接"
+zh-TW = "筆記本連結"
+ja = "ノートブックのリンク"
+ko = "노트북 링크"
+[inputs.help]
+en = "An https:// link to an .ipynb file (GitHub, Hugging Face, Google Drive shared with 'Anyone with the link', or Open in Colab links)."
+zh-CN = "指向 .ipynb 文件的 https:// 链接（支持 GitHub、Hugging Face、设为「知道链接的任何人」的 Google 云端硬盘或 Colab 链接）。"
+
+[[inputs]]
+id = "parameters"
+type = "text"
+[inputs.label]
+en = "Parameters (JSON)"
+zh-CN = "参数（JSON）"
+zh-TW = "參數（JSON）"
+ja = "パラメーター (JSON)"
+ko = "매개변수 (JSON)"
+[inputs.help]
+en = "Optional JSON object, e.g. {\"epochs\": 3}. Replaces matching Colab # @param form fields; other keys are injected after the 'parameters' tagged cell (papermill-style) or at the top."
+zh-CN = "可选 JSON 对象，例如 {\"epochs\": 3}。会替换同名的 Colab # @param 表单字段，其余键按 papermill 方式注入到 parameters 标签单元格之后或顶部。"
+
+[[inputs]]
+id = "hf_token"
+type = "secret"
+[inputs.label]
+en = "Hugging Face token for the notebook (optional)"
+zh-CN = "给笔记本使用的 Hugging Face 令牌（可选）"
+zh-TW = "提供給筆記本的 Hugging Face 權杖（選填）"
+ja = "ノートブック用 Hugging Face トークン（省略可）"
+ko = "노트북용 Hugging Face 토큰(선택 사항)"
+[inputs.help]
+en = "Exposed as HF_TOKEN to notebook cells and used to download private Hugging Face notebooks. Pass only to notebooks you trust."
+zh-CN = "将作为 HF_TOKEN 暴露给笔记本单元格，并用于下载私有 Hugging Face 笔记本。仅提供给你信任的笔记本。"
+
+[[inputs]]
+id = "port"
+type = "number"
+default = 8001
+min = 1024
+max = 65535
+[inputs.label]
+en = "Results server port on the VM"
+zh-CN = "VM 上的结果服务端口"
+zh-TW = "VM 上的結果服務連接埠"
+ja = "VM 上の結果サーバーポート"
+ko = "VM의 결과 서버 포트"
+
+[run]
+script = "worker.py"
+
+[[stages]]
+id = "fetch"
+[stages.label]
+en = "Download notebook"
+zh-CN = "下载笔记本"
+
+[[stages]]
+id = "run"
+[stages.label]
+en = "Run cells"
+zh-CN = "运行单元格"
+
+[[stages]]
+id = "results"
+[stages.label]
+en = "Serve results"
+zh-CN = "准备结果"
+
+[[endpoints]]
+id = "results"
+port_input = "port"
+path = "/"
+health = "/health"
+kind = "http"
+[endpoints.label]
+en = "Executed notebook & outputs"
+zh-CN = "执行后的笔记本与输出文件"
+
+[[keep]]
+path = "/content/outputs"
+[keep.label]
+en = "Executed notebook and files saved by the run"
+zh-CN = "执行后的笔记本和运行保存的文件"

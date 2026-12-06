@@ -38,6 +38,9 @@ pub struct ServerSession {
     pub shape: String,
     pub variant: String,
     pub status: Option<String>,
+    /// Google Cloud region extracted passively from the runtime proxy URL, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
 }
 
 impl ServerSession {
@@ -78,10 +81,29 @@ pub struct EnvironmentCheck {
     pub colab_found: bool,
     pub colab_path: Option<String>,
     pub colab_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colab_version_ok: Option<bool>,
     pub ssh_key_ready: bool,
     pub adc_file_present: bool,
     pub auth_mode: AuthMode,
     pub backend: String,
+    #[serde(default)]
+    pub unadopted_cli_sessions: usize,
+    #[serde(default)]
+    pub install_hint: String,
+    #[serde(default)]
+    pub login_hint: String,
+}
+
+/// Check whether a `colab version` output is at least `0.8.0`.
+pub fn parse_colab_version_ok(version_text: &str) -> Option<bool> {
+    let ver = version_text
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .find(|tok| tok.chars().filter(|&c| c == '.').count() >= 2)?;
+    let mut parts = ver.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    Some(major > 0 || minor >= 8)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,6 +341,7 @@ fn parse_session_line(line: &str) -> Option<ServerSession> {
         shape: String::new(),
         variant: String::new(),
         status: None,
+        region: None,
     };
     let mut saw_hw = false;
     for part in parts {
@@ -901,7 +924,8 @@ Active assignments: 1
         assert!((u.rate_cu_per_hour - 8.9).abs() < 1e-6);
         assert_eq!(u.assignments, 1);
 
-        let argv = build_argv(
+        // G4 only has one memory shape, so high_mem=true must NOT emit --high-mem.
+        let argv_g4 = build_argv(
             AuthMode::Adc,
             Some(Path::new("/tmp/s.json")),
             &CliCommand::New {
@@ -912,7 +936,7 @@ Active assignments: 1
         )
         .unwrap();
         assert_eq!(
-            argv,
+            argv_g4,
             vec![
                 "--auth=adc",
                 "--config",
@@ -921,7 +945,32 @@ Active assignments: 1
                 "-s",
                 "s1",
                 "--gpu",
-                "G4",
+                "G4"
+            ]
+        );
+
+        // T4 supports high_mem and must emit --high-mem.
+        let argv_t4 = build_argv(
+            AuthMode::Adc,
+            Some(Path::new("/tmp/s.json")),
+            &CliCommand::New {
+                name: "s2".into(),
+                accelerator: Accelerator::T4,
+                high_mem: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            argv_t4,
+            vec![
+                "--auth=adc",
+                "--config",
+                "/tmp/s.json",
+                "new",
+                "-s",
+                "s2",
+                "--gpu",
+                "T4",
                 "--high-mem"
             ]
         );

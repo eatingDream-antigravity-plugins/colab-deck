@@ -1,3 +1,4 @@
+use colab_mcp::ctl::{run_ctl_with_coordinator, split_global_flags, CTL_USAGE};
 use colab_mcp::mcp::coordinator::ColabCoordinator;
 use colab_mcp::mcp::server::serve_stdio;
 use std::env;
@@ -19,7 +20,7 @@ fn default_data_dir() -> Option<PathBuf> {
 
 fn usage() -> ! {
     eprintln!(
-        "colab-mcp v{}\nUsage:\n  colab-mcp serve [--data-dir DIR] [--panel-html FILE] [--mock|--real]\n  colab-mcp doctor [--data-dir DIR] [--mock]\n  colab-mcp status [--data-dir DIR] [--mock]\n  colab-mcp --version",
+        "colab-mcp v{}\nUsage:\n  colab-mcp serve [--data-dir DIR] [--panel-html FILE] [--mock|--real]\n  colab-mcp doctor [--data-dir DIR] [--mock]\n  colab-mcp status [--data-dir DIR] [--mock]\n  colab-mcp ctl <command> [options]\n  colab-mcp --version",
         env!("CARGO_PKG_VERSION")
     );
     process::exit(2);
@@ -36,6 +37,54 @@ fn main() {
     }
     if matches!(cmd.as_str(), "--help" | "-h" | "help") {
         usage();
+    }
+
+    if cmd == "ctl" {
+        let raw: Vec<String> = args.collect();
+        if raw.is_empty() || matches!(raw[0].as_str(), "--help" | "-h" | "help") {
+            eprintln!("{CTL_USAGE}");
+            return;
+        }
+        let parsed = match split_global_flags(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("colab-mcp ctl error: {e}");
+                process::exit(2);
+            }
+        };
+        let force_mock =
+            parsed
+                .force_mock
+                .or_else(|| match env::var("COLAB_MCP_BACKEND").ok().as_deref() {
+                    Some("mock") => Some(true),
+                    Some("real") => Some(false),
+                    _ => None,
+                });
+        let Some(data_dir) = parsed.data_dir.or_else(default_data_dir) else {
+            eprintln!(
+                "colab-mcp error: cannot determine data directory; set HOME, COLAB_MCP_DATA_DIR, or pass --data-dir"
+            );
+            process::exit(1);
+        };
+        let coord = ColabCoordinator::new(data_dir, force_mock);
+        let res = run_ctl_with_coordinator(&parsed.rest, &coord);
+        coord.shutdown();
+        match res {
+            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "error": err.message,
+                        "kind": err.ui_kind(),
+                        "localized": err.localized_json(),
+                    }))
+                    .unwrap_or_else(|_| err.message.clone())
+                );
+                process::exit(1);
+            }
+        }
+        return;
     }
 
     let mut data_dir: Option<PathBuf> = None;

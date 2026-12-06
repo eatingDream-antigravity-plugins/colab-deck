@@ -101,6 +101,36 @@ impl Host {
         Ok(())
     }
 
+    /// Spawn an interactive child with piped stdin/stdout/stderr inside its own process group.
+    pub fn spawn_interactive(
+        &self,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<Child> {
+        self.require_external_io()?;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        isolate_process_group(&mut cmd);
+        cmd.spawn().map_err(|e| {
+            let kind = if e.kind() == std::io::ErrorKind::NotFound {
+                ErrorKind::NotInstalled
+            } else {
+                ErrorKind::Io
+            };
+            Error::new(kind, format!("failed to spawn {program}: {e}"))
+        })
+    }
+
     /// Resolve once from the process startup environment.
     pub fn discover_colab(&self) -> Option<PathBuf> {
         if let Some(path) = std::env::var_os("COLAB_MCP_COLAB_BIN") {

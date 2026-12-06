@@ -7,10 +7,12 @@ use super::snapshot::{
 };
 use crate::accounts::AccountRegistry;
 use crate::error::{Error, ErrorKind};
+use crate::location::country_of_region;
+use crate::plugins::COMMUNITY_PLUGINS_URL;
 use crate::sessions::{LedgerData, SpendMeterState, StartSource, StopReason};
 use crate::settings::{Accelerator, BackendMode};
 use crate::tunnel::TunnelState;
-use crate::usage::{published_rate, session_estimated_rate, UsageSnapshot};
+use crate::usage::{expected_rates_for, published_rate, session_estimated_rate, UsageSnapshot};
 use crate::util::{display_path, now_secs, redact_json, value_contains_literal};
 use serde_json::{json, Map, Value};
 use std::cmp::Reverse;
@@ -98,6 +100,8 @@ type LastErrorKey = (
     Option<String>,
 );
 
+type AccountSummaryKey = (BackendMode, u64, u64, u64, Vec<(String, u64)>);
+
 pub(super) struct SnapshotBuilder {
     active_account: CachedSection<(BackendMode, u64)>,
     accounts: CachedSection<(BackendMode, u64)>,
@@ -106,13 +110,18 @@ pub(super) struct SnapshotBuilder {
     usage: CachedSection<(Option<UsageSnapshot>, u64)>,
     balance_history: CachedSection<(AccountKey, u64)>,
     sessions: CachedSection<(AccountKey, u64, u64, u64)>,
-    hardware_rates: CachedSection<BTreeMap<String, f64>>,
+    hardware_rates: CachedSection<(BTreeMap<String, f64>, BTreeMap<String, u64>)>,
     ended_sessions: CachedSection<(AccountKey, u64)>,
     pending_stops: CachedSection<(AccountKey, u64)>,
     provision_jobs: CachedSection<(AccountKey, u64)>,
     tunnels: CachedSection<(AccountKey, u64)>,
     plugins: CachedSection<u64>,
     plugin_runs: CachedSection<(AccountKey, u64)>,
+    code_runs: CachedSection<(AccountKey, u64)>,
+    plugin_errors: CachedSection<u64>,
+    plugins_dir: CachedSection<String>,
+    account_summaries: CachedSection<AccountSummaryKey>,
+    multi_account_totals: CachedSection<AccountSummaryKey>,
     settings: CachedSection<u64>,
     settings_path: CachedSection<String>,
     settings_error: CachedSection<Option<String>>,
@@ -139,6 +148,11 @@ impl SnapshotBuilder {
             tunnels: CachedSection::new(),
             plugins: CachedSection::new(),
             plugin_runs: CachedSection::new(),
+            code_runs: CachedSection::new(),
+            plugin_errors: CachedSection::new(),
+            plugins_dir: CachedSection::new(),
+            account_summaries: CachedSection::new(),
+            multi_account_totals: CachedSection::new(),
             settings: CachedSection::new(),
             settings_path: CachedSection::new(),
             settings_error: CachedSection::new(),
@@ -153,22 +167,24 @@ impl SnapshotBuilder {
 impl ColabCoordinator {
     pub(super) fn publish(&self) {
         let mut b = self.snapshot_write.lock().unwrap();
-        let (
-            key,
-            settings,
-            accounts,
-            ledger,
-            sample,
-            jobs,
-            runs,
-            plugins,
-            hf_token,
-            sver,
-            ledger_error,
-            accounts_error,
-            accounts_error_kind,
-            settings_error,
-        ) = capture_state(&self.state.lock().unwrap());
+        let captured = capture_state(&self.state.lock().unwrap());
+        let key = captured.key;
+        let settings = captured.settings;
+        let accounts = captured.accounts;
+        let ledger = captured.ledger;
+        let sample = captured.sample;
+        let all_samples = captured.all_samples;
+        let jobs = captured.jobs;
+        let runs = captured.runs;
+        let code_runs_ver = captured.code_runs;
+        let plugins = captured.plugins;
+        let plugin_errors_ver = captured.plugin_errors;
+        let hf_token = captured.hf_token;
+        let sver = captured.hf_token_ver;
+        let ledger_error = captured.ledger_error;
+        let accounts_error = captured.accounts_error;
+        let accounts_error_kind = captured.accounts_error_kind;
+        let settings_error = captured.settings_error;
         let secrets: Vec<String> = hf_token.into_iter().collect();
         let mask = secret_has_mask_char(&secrets);
         let tunnel_rev = self.tunnels.revision();
@@ -232,7 +248,10 @@ impl ColabCoordinator {
                     project_pending_stops(&key, &ledger)
                 });
         let hardware_rates = b.hardware_rates.get_or_build_numeric(
-            ledger.hardware_rates.clone(),
+            (
+                ledger.hardware_rates.clone(),
+                ledger.hardware_rate_recorded_at.clone(),
+            ),
             &secrets,
             sver,
             HW_RATE_KEYS,
@@ -290,6 +309,52 @@ impl ColabCoordinator {
             .get_or_build(plugins.ver, &secrets, sver, mask, || {
                 json!(plugins.data.as_ref())
             });
+        let code_runs = b.code_runs.get_or_build(
+            (key.clone(), code_runs_ver.ver),
+            &secrets,
+            sver,
+            mask,
+            || {
+                Value::Array(
+                    code_runs_ver
+                        .iter()
+                        .filter(|r| r.context.key == key)
+                        .map(|r| json!(r.info))
+                        .collect(),
+                )
+            },
+        );
+        let plugin_errors =
+            b.plugin_errors
+                .get_or_build(plugin_errors_ver.ver, &secrets, sver, mask, || {
+                    json!(plugin_errors_ver.data.as_ref())
+                });
+        let plugins_dir_str = display_path(self.plugin_store.dir());
+        let plugins_dir =
+            b.plugins_dir
+                .get_or_build(plugins_dir_str.clone(), &secrets, sver, mask, || {
+                    Value::String(plugins_dir_str)
+                });
+        let summary_key: AccountSummaryKey = (
+            key.mode,
+            accounts.ver,
+            ledger.ver,
+            now / 15,
+            all_samples
+                .iter()
+                .map(|(id, s)| (id.clone(), s.ver))
+                .collect(),
+        );
+        let account_summaries =
+            b.account_summaries
+                .get_or_build(summary_key.clone(), &secrets, sver, mask, || {
+                    project_account_summaries(&key, &accounts, &ledger, &all_samples, now)
+                });
+        let multi_account_totals =
+            b.multi_account_totals
+                .get_or_build(summary_key, &secrets, sver, mask, || {
+                    project_multi_account_totals(&accounts, &all_samples, now)
+                });
         let settings_val = b
             .settings
             .get_or_build(settings.ver, &secrets, sver, mask, || {
@@ -388,6 +453,15 @@ impl ColabCoordinator {
                 ("last_error", Arc::new(last_err[0].clone())),
                 ("last_error_kind", Arc::new(last_err[1].clone())),
                 ("last_error_localized", Arc::new(last_err[2].clone())),
+                ("code_runs", code_runs),
+                ("plugin_errors", plugin_errors),
+                ("plugins_dir", plugins_dir),
+                (
+                    "community_plugins_url",
+                    Arc::new(Value::String(COMMUNITY_PLUGINS_URL.into())),
+                ),
+                ("account_summaries", account_summaries),
+                ("multi_account_totals", multi_account_totals),
             ],
         };
 
@@ -406,55 +480,77 @@ impl ColabCoordinator {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn capture_state(
-    state: &CoordinatorState,
-) -> (
-    AccountKey,
-    Versioned<crate::settings::Settings>,
-    Versioned<AccountRegistry>,
-    Versioned<LedgerData>,
-    Versioned<super::state::AccountSample>,
-    Versioned<Vec<super::state::ManagedJob>>,
-    Versioned<Vec<super::state::ManagedRun>>,
-    Versioned<Vec<crate::plugins::InstalledPlugin>>,
-    Option<String>,
-    u64,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
+struct CapturedState {
+    key: AccountKey,
+    settings: Versioned<crate::settings::Settings>,
+    accounts: Versioned<AccountRegistry>,
+    ledger: Versioned<LedgerData>,
+    sample: Versioned<super::state::AccountSample>,
+    all_samples: Vec<(String, Versioned<super::state::AccountSample>)>,
+    jobs: Versioned<Vec<super::state::ManagedJob>>,
+    runs: Versioned<Vec<super::state::ManagedRun>>,
+    code_runs: Versioned<Vec<super::state::ManagedCodeRun>>,
+    plugins: Versioned<Vec<crate::plugins::InstalledPlugin>>,
+    plugin_errors: Versioned<Vec<crate::plugins::PluginLoadError>>,
+    hf_token: Option<String>,
+    hf_token_ver: u64,
+    ledger_error: Option<String>,
+    accounts_error: Option<String>,
+    accounts_error_kind: Option<String>,
+    settings_error: Option<String>,
+}
+
+fn capture_state(state: &CoordinatorState) -> CapturedState {
     let key = state.active_key();
     let sample = state
         .samples
         .get(&key)
         .cloned()
         .unwrap_or_else(|| state.empty_sample.clone());
-    (
-        key.clone(),
-        state.settings.clone(),
-        state.accounts_versioned(key.mode).clone(),
-        state.ledger_versioned(key.mode).clone(),
+    let accounts = state.accounts_versioned(key.mode).clone();
+    let all_samples = accounts
+        .accounts
+        .iter()
+        .map(|acc| {
+            let k = AccountKey {
+                mode: key.mode,
+                id: acc.id.clone(),
+            };
+            let s = state
+                .samples
+                .get(&k)
+                .cloned()
+                .unwrap_or_else(|| state.empty_sample.clone());
+            (acc.id.clone(), s)
+        })
+        .collect();
+    CapturedState {
+        key: key.clone(),
+        settings: state.settings.clone(),
+        accounts,
+        ledger: state.ledger_versioned(key.mode).clone(),
         sample,
-        state.jobs.clone(),
-        state.runs.clone(),
-        state.plugins.clone(),
-        state.hf_token.clone(),
-        state.hf_token_ver,
-        (key.mode == BackendMode::Real)
+        all_samples,
+        jobs: state.jobs.clone(),
+        runs: state.runs.clone(),
+        code_runs: state.code_runs.clone(),
+        plugins: state.plugins.clone(),
+        plugin_errors: state.plugin_errors.clone(),
+        hf_token: state.hf_token.clone(),
+        hf_token_ver: state.hf_token_ver,
+        ledger_error: (key.mode == BackendMode::Real)
             .then(|| state.real_ledger_error.clone())
             .flatten(),
-        state
+        accounts_error: state
             .real_accounts_error
             .as_ref()
             .map(|error| error.message.clone()),
-        state
+        accounts_error_kind: state
             .real_accounts_error
             .as_ref()
             .map(|error| error.ui_kind().to_owned()),
-        state.settings_error.clone(),
-    )
+        settings_error: state.settings_error.clone(),
+    }
 }
 
 fn project_sessions(
@@ -512,6 +608,11 @@ fn project_sessions(
                         "idle_timeout_secs": w.idle_timeout_secs,
                     })
                 });
+                let region = s
+                    .region
+                    .as_deref()
+                    .or_else(|| tracked.and_then(|t| t.region.as_deref()));
+                let country = region.and_then(country_of_region);
                 json!({
                     "display_name": display.unwrap_or("[?]"),
                     "is_orphan": display.is_none_or(|name| name == "[?]"),
@@ -520,6 +621,9 @@ fn project_sessions(
                     "shape": s.shape,
                     "gpu": tracked.and_then(|t| t.gpu.as_deref()),
                     "vram_mib": tracked.and_then(|t| t.vram_mib),
+                    "region": region,
+                    "country": country,
+                    "drive_connected_at_epoch": tracked.and_then(|t| t.drive_connected_at),
                     "started_at_epoch": started_at,
                     "uptime_secs": sampled_at.saturating_sub(started_at),
                     "start_source": start_source,
@@ -569,6 +673,12 @@ fn project_hardware_rates(ledger: &LedgerData) -> Value {
             .get(LedgerData::hw_key_str(acc, true))
             .copied();
         let measured = measured_std.or(measured_hi);
+        let tiers = expected_rates_for(acc, false, None, ledger);
+        let high_mem_tiers = if acc.supports_high_mem() {
+            expected_rates_for(acc, true, None, ledger)
+        } else {
+            Vec::new()
+        };
         map.insert(
             acc.as_str().to_owned(),
             json!({
@@ -576,10 +686,109 @@ fn project_hardware_rates(ledger: &LedgerData) -> Value {
                 "high_mem_cu_per_hour": measured_hi.unwrap_or_else(|| published_rate(acc, true)),
                 "measured": measured.is_some(),
                 "high_mem_measured": measured_hi.is_some(),
+                "tiers": tiers,
+                "high_mem_tiers": high_mem_tiers,
             }),
         );
     }
     Value::Object(map)
+}
+
+fn project_account_summaries(
+    active_key: &AccountKey,
+    accounts: &AccountRegistry,
+    ledger: &LedgerData,
+    all_samples: &[(String, Versioned<super::state::AccountSample>)],
+    now: u64,
+) -> Value {
+    let by_id: HashMap<&str, &super::state::AccountSample> = all_samples
+        .iter()
+        .map(|(id, sample)| (id.as_str(), sample.data.as_ref()))
+        .collect();
+    Value::Array(
+        accounts
+            .accounts
+            .iter()
+            .map(|profile| {
+                let sample = by_id.get(profile.id.as_str()).copied();
+                let usage = sample.and_then(|s| s.usage);
+                let sessions: Vec<Value> = sample
+                    .map(|s| {
+                        s.live
+                            .iter()
+                            .map(|sess| {
+                                let tracked = ledger
+                                    .active_for_account(&profile.id)
+                                    .into_iter()
+                                    .find(|t| {
+                                        t.endpoint.as_deref() == Some(sess.endpoint.as_str())
+                                    });
+                                let display = sess.name.as_deref().or_else(|| {
+                                    tracked.filter(|t| t.name != "[?]").map(|t| t.name.as_str())
+                                });
+                                let region = sess
+                                    .region
+                                    .as_deref()
+                                    .or_else(|| tracked.and_then(|t| t.region.as_deref()));
+                                json!({
+                                    "display_name": display.unwrap_or("[?]"),
+                                    "is_orphan": display.is_none_or(|n| n == "[?]"),
+                                    "endpoint": sess.endpoint,
+                                    "hardware": sess.hardware,
+                                    "region": region,
+                                    "country": region.and_then(country_of_region),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                json!({
+                    "id": profile.id,
+                    "label": profile.label,
+                    "email": profile.email,
+                    "auth_mode": profile.auth_mode,
+                    "active": profile.id == active_key.id,
+                    "balance_cu": usage.map(|u| u.balance_cu),
+                    "projected_balance_cu": usage.map(|u| u.projected_balance(now)),
+                    "rate_cu_per_hour": usage.map(|u| u.rate_cu_per_hour),
+                    "stale": usage.is_none_or(|u| u.stale),
+                    "sampled_at_epoch": sample.and_then(|s| s.sampled_at),
+                    "session_count": sessions.len(),
+                    "sessions": sessions,
+                    "error": sample.and_then(|s| s.error.as_deref()),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn project_multi_account_totals(
+    accounts: &AccountRegistry,
+    all_samples: &[(String, Versioned<super::state::AccountSample>)],
+    now: u64,
+) -> Value {
+    let mut total_balance = 0.0_f64;
+    let mut total_projected = 0.0_f64;
+    let mut total_rate = 0.0_f64;
+    let mut total_sessions = 0usize;
+    let mut accounts_with_balance = 0usize;
+    for (_, sample) in all_samples {
+        total_sessions += sample.live.len();
+        if let Some(u) = sample.usage {
+            total_balance += u.balance_cu;
+            total_projected += u.projected_balance(now);
+            total_rate += u.rate_cu_per_hour;
+            accounts_with_balance += 1;
+        }
+    }
+    json!({
+        "account_count": accounts.accounts.len(),
+        "accounts_with_balance": accounts_with_balance,
+        "total_balance_cu": (accounts_with_balance > 0).then_some(total_balance),
+        "total_projected_balance_cu": (accounts_with_balance > 0).then_some(total_projected),
+        "total_rate_cu_per_hour": total_rate,
+        "total_sessions": total_sessions,
+    })
 }
 
 fn project_ended_sessions(key: &AccountKey, ledger: &LedgerData) -> Value {

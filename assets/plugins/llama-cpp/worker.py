@@ -2,10 +2,12 @@
 """Bundled llama.cpp GGUF deployment worker (executes ONLY on the Colab VM).
 
 Reads `PLUGIN_INPUT_*` and optional `PLUGIN_HF_TOKEN`, downloads prebuilt
-llama.cpp CUDA binaries + the best-fitting GGUF quantisation, preserves
-`/usr/lib64-nvidia` on `LD_LIBRARY_PATH` to prevent silent CPU fallback,
-warms up CUDA kernels and writes atomic status. Downloads and inference
-update the VM watchdog heartbeat when they make progress.
+llama.cpp CUDA binaries + the best-fitting GGUF quantisation (plus optional
+vision projector `mmproj`), preserves `/usr/lib64-nvidia` on `LD_LIBRARY_PATH`
+to prevent silent CPU fallback, supports speculative decoding (MTP), custom
+`llama_tag`, and validated `extra_args`, warms up CUDA kernels and writes
+atomic status. Downloads and inference update the VM watchdog heartbeat when
+they make progress.
 """
 
 import hashlib
@@ -13,9 +15,11 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
-import socket
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -36,13 +40,32 @@ CTX = int(float(E("PLUGIN_INPUT_CTX", "0") or 0))
 PORT = int(float(E("PLUGIN_INPUT_PORT", "8000") or 8000))
 ALIAS = E("PLUGIN_INPUT_ALIAS", "").strip()
 KV = (E("PLUGIN_INPUT_KV", "auto") or "auto").strip()
+MMPROJ = (E("PLUGIN_INPUT_MMPROJ", "auto") or "auto").strip()
+MTP = (E("PLUGIN_INPUT_MTP", "auto") or "auto").strip()
+LLAMA_TAG_INPUT = (E("PLUGIN_INPUT_LLAMA_TAG", "pinned") or "pinned").strip()
 API_KEY = E("PLUGIN_INPUT_API_KEY", "")
+EXTRA_ARGS = E("PLUGIN_INPUT_EXTRA_ARGS", "")
 HF_TOKEN = E("PLUGIN_HF_TOKEN", "")
 NVIDIA_LIB = "/usr/lib64-nvidia"
 BIN_DIR = "/content/llama-bin"
 MODEL_DIR = "/content/models"
 
 _server_proc = None
+
+# Fitting constants shared with src/quant.rs
+RESERVE_MIB = 1024.0
+COMPUTE_MIB = 512.0
+COMPUTE_FRACTION = 0.05
+BUDGET_FRACTION = 0.97
+FALLBACK_KV_BYTES_PER_TOKEN = 128 * 1024
+FALLBACK_CTX = 32768
+MIN_AUTO_CTX = 8192
+KV_FACTOR = {"f16": 1.0, "q8_0": 34.0 / 64.0, "q4_0": 18.0 / 64.0}
+FULL_PRECISION = ("F16", "BF16", "F32")
+LOW_BIT_PREFIXES = ("Q3", "Q2", "Q1", "IQ3", "IQ2", "IQ1", "TQ")
+FORBIDDEN_EXTRA_FLAGS = frozenset(
+    {"--host", "--port", "--api-key", "--api-key-file", "--ssl-key-file", "--ssl-cert-file"}
+)
 
 
 def touch_heartbeat():
@@ -95,19 +118,210 @@ def detect_gpu():
     return parts[0], int(float(parts[1]))
 
 
+def gpu_used_mib():
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=10,
+        ).strip()
+        if out:
+            return int(float(out.splitlines()[0].strip()))
+    except Exception:
+        pass
+    return None
+
+
+# ------------------------------------------------------------- GGUF header & fit
+
+GGUF_SCALARS = {
+    0: "<B",
+    1: "<b",
+    2: "<H",
+    3: "<h",
+    4: "<I",
+    5: "<i",
+    6: "<f",
+    7: "<?",
+    10: "<Q",
+    11: "<q",
+    12: "<d",
+}
+
+
+class _Truncated(Exception):
+    pass
+
+
+def parse_gguf_metadata(data):
+    """Parse as many GGUF key/value entries as `data` holds (partial header is fine)."""
+    pos = [0]
+
+    def take(n):
+        if pos[0] + n > len(data):
+            raise _Truncated()
+        b = data[pos[0] : pos[0] + n]
+        pos[0] += n
+        return b
+
+    def unpack(fmt):
+        return struct.unpack(fmt, take(struct.calcsize(fmt)))[0]
+
+    def string():
+        return take(unpack("<Q")).decode("utf-8", "replace")
+
+    def value(t):
+        if t in GGUF_SCALARS:
+            return unpack(GGUF_SCALARS[t])
+        if t == 8:
+            return string()
+        if t == 9:
+            et, n = unpack("<I"), unpack("<Q")
+            if et == 8:
+                for _ in range(n):
+                    string()
+                return None
+            if et in GGUF_SCALARS and n <= 4096:
+                return [value(et) for _ in range(n)]
+            take(n * struct.calcsize(GGUF_SCALARS.get(et, "<B")))
+            return None
+        raise _Truncated()
+
+    meta = {}
+    try:
+        if take(4) != b"GGUF" or unpack("<I") < 2:
+            return meta
+        unpack("<Q")
+        count = unpack("<Q")
+        for _ in range(count):
+            key = string()
+            meta[key] = value(unpack("<I"))
+    except _Truncated:
+        pass
+    return meta
+
+
+def kv_params(meta):
+    """Return `(kv_bytes_per_token_at_f16, model_context_len, has_mtp_layers)`."""
+    arch = meta.get("general.architecture")
+    has_mtp = any("nextn_predict_layers" in k or "mtp_num_hidden_layers" in k for k in meta)
+    if not isinstance(arch, str):
+        return None, None, has_mtp
+
+    def g(name):
+        return meta.get(f"{arch}.{name}")
+
+    ctx = g("context_length")
+    blocks = g("block_count")
+    heads = g("attention.head_count")
+    kv_heads = g("attention.head_count_kv")
+    embd = g("embedding_length")
+    if isinstance(heads, list):
+        heads = max(heads) if heads else None
+    key_len = g("attention.key_length") or (embd // heads if embd and heads else None)
+    val_len = g("attention.value_length") or key_len
+    if not blocks or not key_len:
+        return None, ctx, has_mtp
+    if isinstance(kv_heads, list):
+        per_layer = sum(int(h) for h in kv_heads) * (key_len + val_len)
+        return per_layer * 2, ctx, has_mtp
+    kv_heads = kv_heads or heads
+    if not kv_heads:
+        return None, ctx, has_mtp
+    interval = g("full_attention_interval")
+    layers = blocks // interval if isinstance(interval, int) and interval > 0 else blocks
+    return layers * kv_heads * (key_len + val_len) * 2, ctx, has_mtp
+
+
+def read_gguf_header(repo, path, nbytes=16 * 1024 * 1024):
+    quoted = urllib.parse.quote(path, safe="/")
+    url = f"https://huggingface.co/{repo}/resolve/main/{quoted}"
+    try:
+        with open_https(
+            url,
+            hf_host,
+            hf_token=HF_TOKEN,
+            extra_headers={"Range": f"bytes=0-{nbytes - 1}"},
+        ) as resp:
+            return parse_gguf_metadata(resp.read(nbytes))
+    except Exception:
+        return {}
+
+
+def pick_mmproj(mmproj_files, requested=None):
+    req = (MMPROJ if requested is None else requested).strip()
+    if req.lower() == "none" or not mmproj_files:
+        return None
+    cands = list(mmproj_files)
+    if req.lower() != "auto":
+        cands = [item for item in cands if req.lower() in item[0].lower()]
+        if not cands:
+            raise RuntimeError(f"No vision projector (mmproj) matches {req!r}")
+    cands.sort(
+        key=lambda item: (
+            0
+            if re.search(r"[-_]f16", item[0].lower())
+            else 1
+            if "bf16" in item[0].lower()
+            else 2,
+            item[0],
+        )
+    )
+    return cands[0]
+
+
+def parse_extra_args(raw):
+    text = (raw or "").strip()
+    if not text:
+        return []
+    if any(ord(c) < 32 and c not in ("\t",) for c in text):
+        raise RuntimeError("extra_args cannot contain control characters")
+    try:
+        tokens = shlex.split(text)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid extra_args syntax: {exc}") from None
+    for tok in tokens:
+        flag = tok.split("=", 1)[0]
+        if flag in FORBIDDEN_EXTRA_FLAGS:
+            raise RuntimeError(f"extra_args cannot override {flag}")
+    return tokens
+
+
+def estimate_mib(weights, mmproj_bytes, kv_bytes_per_token, ctx, kv):
+    mib = 1024.0 * 1024.0
+    w = weights / mib
+    return (
+        w
+        + mmproj_bytes / mib
+        + kv_bytes_per_token * KV_FACTOR.get(kv, 1.0) * ctx / mib
+        + RESERVE_MIB
+        + COMPUTE_MIB
+        + COMPUTE_FRACTION * w
+    )
+
+
 def pick_gguf_files(repo, vram_mib, requested_quant):
     tree = hf_get_json(f"https://huggingface.co/api/models/{repo}/tree/main?recursive=true")
     by_q = {}
+    mmproj_files = []
     for item in tree:
         if item.get("type") != "file":
             continue
         path = item.get("path", "")
-        if not path.lower().endswith(".gguf") or "mmproj" in path.lower():
+        if not path.lower().endswith(".gguf"):
             continue
-        size = (item.get("lfs") or {}).get("size") or item.get("size") or 0
+        size = int((item.get("lfs") or {}).get("size") or item.get("size") or 0)
+        if "mmproj" in os.path.basename(path).lower():
+            mmproj_files.append((path, size))
+            continue
         stem = re.sub(r"-\d{5}-of-\d{5}$", "", os.path.basename(path)[:-5])
         toks = re.split(r"[-.]", stem)
-        q = next((t.upper() for t in reversed(toks) if re.match(r"^(IQ|TQ|Q)\d|^(F16|BF16|F32)$", t, re.I)), None)
+        q = None
+        for idx in range(len(toks) - 1, -1, -1):
+            t = toks[idx]
+            if re.match(r"^(IQ|TQ|Q)\d|^(F16|BF16|F32)$|^MXFP4", t, re.I):
+                q = ("UD-" + t.upper()) if idx > 0 and toks[idx - 1].lower() == "ud" else t.upper()
+                break
         if not q:
             continue
         entry = by_q.setdefault(q, {"quant": q, "files": [], "size": 0})
@@ -116,16 +330,75 @@ def pick_gguf_files(repo, vram_mib, requested_quant):
     variants = sorted(by_q.values(), key=lambda v: (-v["size"], v["quant"]))
     for v in variants:
         v["files"].sort()
+    if not variants:
+        return None
+
+    mm_choice = pick_mmproj(mmproj_files)
+    mm_size = mm_choice[1] if mm_choice else 0
+    header = read_gguf_header(repo, variants[-1]["files"][0][0])
+    kvb, model_ctx, has_mtp = kv_params(header)
+    kvb = kvb or FALLBACK_KV_BYTES_PER_TOKEN
+
+    if CTX > 0:
+        ctx_ladder = [CTX]
+    else:
+        mx = int(model_ctx) if isinstance(model_ctx, int) and model_ctx > 0 else FALLBACK_CTX
+        ctx_ladder, c = [mx], mx
+        while c // 2 >= MIN_AUTO_CTX:
+            c //= 2
+            ctx_ladder.append(c)
+
+    kv_candidates = [KV] if KV in ("f16", "q8_0", "q4_0") else ["f16", "q8_0"]
+    budget_mib = vram_mib * BUDGET_FRACTION
+
+    def try_fit(v, ctx):
+        for kv in kv_candidates:
+            est = estimate_mib(v["size"], mm_size, kvb, ctx, kv)
+            if est <= budget_mib:
+                return {
+                    **v,
+                    "kv": kv,
+                    "ctx": ctx,
+                    "mmproj": mm_choice,
+                    "has_mtp": has_mtp,
+                    "estimate_mib": int(est + 0.999),
+                    "budget_mib": int(budget_mib),
+                }
+        return None
+
     if requested_quant.lower() != "auto":
         for v in variants:
             if v["quant"].lower() == requested_quant.lower():
-                return v
-    budget_bytes = int(vram_mib * 1024 * 1024 * 0.78)
-    quantised = [v for v in variants if v["quant"] not in ("F16", "BF16", "F32")] or variants
-    for v in quantised:
-        if v["size"] <= budget_bytes:
-            return v
-    return quantised[-1] if quantised else None
+                for ctx in ctx_ladder:
+                    fitted = try_fit(v, ctx)
+                    if fitted:
+                        return fitted
+                return {**v, "kv": kv_candidates[-1], "ctx": ctx_ladder[-1], "mmproj": mm_choice, "has_mtp": has_mtp}
+        return None
+
+    quantised = [v for v in variants if v["quant"] not in FULL_PRECISION] or variants
+    normal = [
+        v
+        for v in quantised
+        if not (v["quant"][3:] if v["quant"].startswith("UD-") else v["quant"]).startswith(LOW_BIT_PREFIXES)
+    ]
+    for tier in (normal, quantised):
+        for ctx in ctx_ladder:
+            for v in tier:
+                fitted = try_fit(v, ctx)
+                if fitted:
+                    return fitted
+    fallback = quantised[-1]
+    return {
+        **fallback,
+        "kv": kv_candidates[-1],
+        "ctx": ctx_ladder[-1],
+        "mmproj": mm_choice,
+        "has_mtp": has_mtp,
+    }
+
+
+# ------------------------------------------------------------- hardened HTTP & archive
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -137,10 +410,12 @@ HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()
 LLAMA_TAG = "b12224"
 # Published SHA-256 digests from ggml-org/llama.cpp build attestation 65373769.
 RELEASES = {
-    f"llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz":
-        "45bd81d4a46eb25c1d4ea9bbf755c0ff609632e3b9606814770fc2460d9738da",
-    f"cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz":
-        "c1dfe6426e0548c9d15a8e99917a8ff9654d6729ece6006503cce75aa747565f",
+    f"llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz": (
+        "45bd81d4a46eb25c1d4ea9bbf755c0ff609632e3b9606814770fc2460d9738da"
+    ),
+    f"cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz": (
+        "c1dfe6426e0548c9d15a8e99917a8ff9654d6729ece6006503cce75aa747565f"
+    ),
 }
 MAX_ARCHIVE = 2 * 1024**3
 MAX_EXPANDED = 4 * 1024**3
@@ -158,15 +433,22 @@ def hf_host(host):
     return host == "huggingface.co" or host.endswith(".hf.co")
 
 
-def open_https(url, allowed_host, *, accept=None, hf_token=None):
+def open_https(url, allowed_host, *, accept=None, hf_token=None, extra_headers=None):
     for _ in range(6):
         target = urllib.parse.urlsplit(url)
-        if (target.scheme != "https" or not target.hostname or not allowed_host(target.hostname)
-                or target.username is not None or target.password is not None
-                or target.port not in (None, 443)
-                or any(c.isspace() or ord(c) < 32 or c == "\\" for c in url)):
+        if (
+            target.scheme != "https"
+            or not target.hostname
+            or not allowed_host(target.hostname)
+            or target.username is not None
+            or target.password is not None
+            or target.port not in (None, 443)
+            or any(c.isspace() or ord(c) < 32 or c == "\\" for c in url)
+        ):
             raise RuntimeError("Rejected download endpoint")
         headers = {"User-Agent": "colab-mcp"}
+        if extra_headers:
+            headers.update(extra_headers)
         if accept:
             headers["Accept"] = accept
         if hf_token and target.hostname == "huggingface.co":
@@ -233,7 +515,9 @@ def archive_files(archive, target):
             if not (member.isfile() or member.issym() or member.islnk()):
                 raise RuntimeError("Unsupported llama.cpp archive member")
             name = path.name
-            if name != "llama-server" and not re.fullmatch(r"lib[A-Za-z0-9_.+-]+[.]so(?:[.][0-9]+)*", name):
+            if name != "llama-server" and not re.fullmatch(
+                r"lib[A-Za-z0-9_.+-]+[.]so(?:[.][0-9]+)*", name
+            ):
                 continue
             if name in seen:
                 raise RuntimeError("Duplicate binary or library in llama.cpp archive")
@@ -247,10 +531,12 @@ def archive_files(archive, target):
             with tf.extractfile(member) as source, (target / name).open("xb") as output:
                 shutil.copyfileobj(source, output, CHUNK)
             (target / name).chmod(0o700 if name == "llama-server" else 0o600)
-    # Copy only validated library aliases as hard links to files inside this private directory.
     while links:
-        resolved = {name: source for name, source in links.items()
-                    if source in seen and source not in links and (target / source).is_file()}
+        resolved = {
+            name: source
+            for name, source in links.items()
+            if source in seen and source not in links and (target / source).is_file()
+        }
         if not resolved:
             raise RuntimeError("Unresolved llama.cpp library alias")
         for name, source in resolved.items():
@@ -258,40 +544,85 @@ def archive_files(archive, target):
             del links[name]
 
 
+def resolve_llama_tags(requested):
+    req = (requested or "pinned").strip()
+    if req in ("pinned", "", LLAMA_TAG):
+        return [LLAMA_TAG]
+    if req != "latest":
+        if not re.fullmatch(r"b[0-9]{4,7}", req):
+            raise RuntimeError("llama_tag must be 'pinned', 'latest', or a tag like b12430")
+        return [req]
+    tags = []
+    try:
+        out = subprocess.run(
+            ["git", "ls-remote", "--tags", "--refs", "https://github.com/ggml-org/llama.cpp", "b*"],
+            capture_output=True,
+            text=True,
+            timeout=45,
+            check=False,
+        ).stdout
+        nums = sorted({int(m.group(1)) for m in re.finditer(r"refs/tags/b(\d+)$", out, re.M)}, reverse=True)
+        tags = [f"b{n}" for n in nums[:4]]
+    except Exception:
+        pass
+    if LLAMA_TAG not in tags:
+        tags.append(LLAMA_TAG)
+    return tags
+
+
 def ensure_llama_server(target):
     cache = pathlib.Path(BIN_DIR)
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for asset, expected in RELEASES.items():
-        cached = cache / asset
-        # Validate the exact private copy that we extract. A cached executable is never reused.
-        with tempfile.TemporaryDirectory(dir=RUN_DIR, prefix="archive-") as staging:
-            archive = pathlib.Path(staging) / asset
-            cached_ok = (cached.is_file() and not cached.is_symlink()
-                         and cached.stat().st_size <= MAX_ARCHIVE)
-            if cached_ok:
-                shutil.copyfile(cached, archive)
-                cached_ok = sha256(archive) == expected
-            if not cached_ok:
-                archive.unlink(missing_ok=True)
-                url = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/{asset}"
-                download(url, archive, release_host, MAX_ARCHIVE)
-                if sha256(archive) != expected:
-                    raise RuntimeError("llama.cpp archive SHA-256 mismatch")
-                # Cache is optional and never consulted without digest verification.
-                with tempfile.NamedTemporaryFile(dir=cache, delete=False) as entry:
-                    staged = pathlib.Path(entry.name)
-                    try:
-                        with archive.open("rb") as source:
-                            shutil.copyfileobj(source, entry, CHUNK)
-                        entry.flush()
-                        os.replace(staged, cached)
-                    finally:
-                        staged.unlink(missing_ok=True)
-            archive_files(archive, target)
-    binary = target / "llama-server"
-    if not binary.is_file():
-        raise RuntimeError("Verified release did not contain llama-server")
-    return str(binary)
+    last_err = None
+    for tag in resolve_llama_tags(LLAMA_TAG_INPUT):
+        assets = [
+            f"llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+            f"cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        ]
+        stage_extract = pathlib.Path(tempfile.mkdtemp(dir=RUN_DIR, prefix="extract-"))
+        try:
+            for asset in assets:
+                expected = RELEASES.get(asset)
+                cached = cache / asset
+                with tempfile.TemporaryDirectory(dir=RUN_DIR, prefix="archive-") as staging:
+                    archive = pathlib.Path(staging) / asset
+                    cached_ok = (
+                        expected is not None
+                        and cached.is_file()
+                        and not cached.is_symlink()
+                        and cached.stat().st_size <= MAX_ARCHIVE
+                    )
+                    if cached_ok:
+                        shutil.copyfile(cached, archive)
+                        cached_ok = sha256(archive) == expected
+                    if not cached_ok:
+                        archive.unlink(missing_ok=True)
+                        url = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{asset}"
+                        download(url, archive, release_host, MAX_ARCHIVE)
+                        if expected is not None and sha256(archive) != expected:
+                            raise RuntimeError("llama.cpp archive SHA-256 mismatch")
+                        if expected is not None:
+                            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as entry:
+                                staged = pathlib.Path(entry.name)
+                                try:
+                                    with archive.open("rb") as source:
+                                        shutil.copyfileobj(source, entry, CHUNK)
+                                    entry.flush()
+                                    os.replace(staged, cached)
+                                finally:
+                                    staged.unlink(missing_ok=True)
+                    archive_files(archive, stage_extract)
+            binary = stage_extract / "llama-server"
+            if not binary.is_file():
+                raise RuntimeError("Verified release did not contain llama-server")
+            for item in stage_extract.iterdir():
+                os.replace(item, target / item.name)
+            return str(target / "llama-server")
+        except Exception as exc:
+            last_err = exc
+        finally:
+            shutil.rmtree(stage_extract, ignore_errors=True)
+    raise RuntimeError(f"Could not install llama-server: {last_err}")
 
 
 def download_model(repo, files):
@@ -300,8 +631,14 @@ def download_model(repo, files):
     local_paths = []
     for idx, (name, size) in enumerate(files, 1):
         rel = pathlib.PurePosixPath(name)
-        if (rel.is_absolute() or ".." in rel.parts or "\\" in name
-                or not rel.name or not isinstance(size, int) or not 0 < size <= 128 * 1024**3):
+        if (
+            rel.is_absolute()
+            or ".." in rel.parts
+            or "\\" in name
+            or not rel.name
+            or not isinstance(size, int)
+            or not 0 < size <= 128 * 1024**3
+        ):
             raise RuntimeError("Invalid model file path or size")
         path = target.joinpath(*rel.parts)
         if not path.resolve().is_relative_to(target.resolve()):
@@ -312,8 +649,13 @@ def download_model(repo, files):
             quoted = urllib.parse.quote(name, safe="/")
             with tempfile.TemporaryDirectory(dir=path.parent, prefix="download-") as work:
                 staged = pathlib.Path(work) / "gguf"
-                got = download(f"https://huggingface.co/{repo}/resolve/main/{quoted}",
-                               staged, hf_host, size, token=HF_TOKEN)
+                got = download(
+                    f"https://huggingface.co/{repo}/resolve/main/{quoted}",
+                    staged,
+                    hf_host,
+                    size,
+                    token=HF_TOKEN,
+                )
                 if got != size:
                     raise RuntimeError("Model download size differs from repository metadata")
                 os.replace(staged, path)
@@ -333,7 +675,6 @@ def stop_server():
 
 
 def serve_until_exit():
-    # Successful inference changes the token counters. Health checks and idling do not.
     previous = None
     while _server_proc.poll() is None:
         try:
@@ -341,8 +682,11 @@ def serve_until_exit():
             req = urllib.request.Request(f"http://127.0.0.1:{PORT}/metrics", headers=headers)
             with HTTP.open(req, timeout=3) as response:
                 metric = response.read(65536).decode()
-            counters = tuple(line for line in metric.splitlines()
-                             if line.startswith(("llamacpp:tokens_predicted_total ", "llamacpp:prompt_tokens_total ")))
+            counters = tuple(
+                line
+                for line in metric.splitlines()
+                if line.startswith(("llamacpp:tokens_predicted_total ", "llamacpp:prompt_tokens_total "))
+            )
             if previous is not None and counters and counters != previous:
                 touch_heartbeat()
             previous = counters or previous
@@ -363,7 +707,17 @@ def main():
         write_status("failed", "detect", 0.0, "Expected port 1–65535, excluding Colab port 8080")
         return 1
     if API_KEY.startswith("#") or any(c.isspace() or unicodedata.category(c) == "Cc" for c in API_KEY):
-        write_status("failed", "detect", 0.0, "Server API key cannot start with # or contain whitespace or control characters")
+        write_status(
+            "failed",
+            "detect",
+            0.0,
+            "Server API key cannot start with # or contain whitespace or control characters",
+        )
+        return 1
+    try:
+        extra_tokens = parse_extra_args(EXTRA_ARGS)
+    except RuntimeError as exc:
+        write_status("failed", "detect", 0.0, str(exc))
         return 1
 
     os.umask(0o077)
@@ -380,6 +734,10 @@ def main():
         write_status("running", "download", 0.35, f"Downloading model ({chosen['quant']})")
         server_bin = ensure_llama_server(pathlib.Path(binary_dir.name))
         model_path = download_model(REPO, chosen["files"])
+        mmproj_path = None
+        mm_entry = chosen.get("mmproj")
+        if mm_entry:
+            mmproj_path = download_model(REPO, [mm_entry])
 
         write_status("running", "server", 0.75, f"Starting server on port {PORT}")
         with socket.socket() as listener:
@@ -393,52 +751,98 @@ def main():
             "LD_LIBRARY_PATH": f"{os.path.dirname(server_bin)}:{NVIDIA_LIB}",
         }
         model_id = ALIAS or REPO.split("/")[-1]
-        cmd = [
-            server_bin,
-            "-m", model_path,
-            "--host", "127.0.0.1",
-            "--port", str(PORT),
-            "--alias", model_id,
-            "-ngl", "999",
-            "-fa", "on",
-            "--jinja",
-            "--metrics",
-            "-np", "1",
-        ]
-        if CTX > 0:
-            cmd.extend(["-c", str(CTX)])
-        if KV in ("f16", "q8_0", "q4_0"):
-            cmd.extend(["-ctk", KV, "-ctv", KV])
+        chosen_ctx = CTX if CTX > 0 else int(chosen.get("ctx") or 0)
+        chosen_kv = KV if KV in ("f16", "q8_0", "q4_0") else chosen.get("kv")
+        kv_attempts = [chosen_kv] + (["q8_0"] if KV == "auto" and chosen_kv == "f16" else [])
+        has_mtp = bool(chosen.get("has_mtp"))
+        mtp_attempts = ([True, False] if has_mtp else [False]) if MTP == "auto" else [MTP == "on"]
+
+        key_file = None
         if API_KEY:
             key_file = pathlib.Path(binary_dir.name) / "api-key"
             with key_file.open("x") as key:
                 key.write(API_KEY + "\n")
-            cmd.extend(["--api-key-file", str(key_file)])
 
-        with open(os.path.join(RUN_DIR, "server.log"), "ab") as log:
-            _server_proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+        healthy = False
+        active_kv = chosen_kv
+        active_mtp = False
+        for mtp_on in mtp_attempts:
+            for kv_mode in kv_attempts:
+                active_kv = kv_mode
+                active_mtp = mtp_on
+                cmd = [
+                    server_bin,
+                    "-m",
+                    model_path,
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(PORT),
+                    "--alias",
+                    model_id,
+                    "-ngl",
+                    "999",
+                    "-fa",
+                    "on",
+                    "--jinja",
+                    "--metrics",
+                    "-np",
+                    "1",
+                ]
+                if chosen_ctx > 0:
+                    cmd.extend(["-c", str(chosen_ctx)])
+                if kv_mode in ("f16", "q8_0", "q4_0"):
+                    cmd.extend(["-ctk", kv_mode, "-ctv", kv_mode])
+                if mmproj_path:
+                    cmd.extend(["--mmproj", mmproj_path])
+                if mtp_on:
+                    cmd.extend(["--spec-type", "draft-mtp"])
+                if key_file is not None:
+                    cmd.extend(["--api-key-file", str(key_file)])
+                cmd.extend(extra_tokens)
 
-        for _ in range(90):
-            if _server_proc.poll() is not None:
-                raise RuntimeError("llama-server exited prematurely; inspect server.log")
-            try:
-                with HTTP.open(f"http://127.0.0.1:{PORT}/health", timeout=2) as r:
-                    if r.status == 200:
+                with open(os.path.join(RUN_DIR, "server.log"), "ab") as log:
+                    _server_proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+
+                for _ in range(90):
+                    if _server_proc.poll() is not None:
                         break
-            except Exception:
-                time.sleep(2)
-        else:
-            raise RuntimeError("llama-server health endpoint timed out")
+                    try:
+                        with HTTP.open(f"http://127.0.0.1:{PORT}/health", timeout=2) as r:
+                            if r.status == 200:
+                                healthy = True
+                                break
+                    except Exception:
+                        time.sleep(2)
+                if healthy:
+                    break
+                stop_server()
+            if healthy:
+                break
 
-        if API_KEY:
+        if not healthy:
+            raise RuntimeError("llama-server exited prematurely or health endpoint timed out; inspect server.log")
+
+        if key_file is not None and key_file.exists():
             key_file.unlink()
+
+        used = gpu_used_mib()
+        if gpu_name and used is not None and used < 512:
+            raise RuntimeError(
+                f"llama-server started but uses only {used} MiB VRAM; refusing silent CPU fallback"
+            )
+
         write_status("running", "warmup", 0.9, "Warming up")
-        body = json.dumps({"model": model_id, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}).encode()
+        body = json.dumps(
+            {"model": model_id, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}
+        ).encode()
         req_headers = {"Content-Type": "application/json"}
         if API_KEY:
             req_headers["Authorization"] = f"Bearer {API_KEY}"
         try:
-            req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body, headers=req_headers)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body, headers=req_headers
+            )
             with HTTP.open(req, timeout=60) as response:
                 result = json.loads(response.read(65536))
                 if response.status != 200 or not isinstance(result, dict) or not result.get("choices"):
@@ -455,7 +859,15 @@ def main():
             "warmup",
             1.0,
             f"Serving {model_id} ({chosen['quant']})",
-            outputs={"model_id": model_id, "quant": chosen["quant"], "gpu": gpu_name, "port": PORT},
+            outputs={
+                "model_id": model_id,
+                "quant": chosen["quant"],
+                "gpu": gpu_name,
+                "port": PORT,
+                "kv": active_kv,
+                "mtp": active_mtp,
+                "mmproj": mm_entry[0] if mm_entry else None,
+            },
         )
         serve_until_exit()
         return 0

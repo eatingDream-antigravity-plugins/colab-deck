@@ -509,6 +509,17 @@ impl ColabCoordinator {
         action: &str,
         hours: Option<f64>,
     ) -> Result<WatchdogState> {
+        self.watchdog_action_checked(ctx, name, action, hours, false)
+    }
+
+    pub(crate) fn watchdog_action_checked(
+        &self,
+        ctx: AccountContext,
+        name: &str,
+        action: &str,
+        hours: Option<f64>,
+        enforce_due: bool,
+    ) -> Result<WatchdogState> {
         if !matches!(action, "extend" | "cancel" | "arm") {
             return Err(Error::invalid("action", "unknown watchdog action"));
         }
@@ -529,6 +540,38 @@ impl ColabCoordinator {
             let file = &pinned_file(&ctx, pin.as_ref());
             let backend = ctx.backend.as_ref();
             let account = &ctx.key.id;
+            if action == "extend" && enforce_due {
+                let add_secs = (hours.unwrap_or(2.0) * 3600.0) as u64;
+                let current_remaining = {
+                    let state = self.state.lock().unwrap();
+                    state
+                        .ledger(ctx.key.mode)
+                        .sessions
+                        .iter()
+                        .find(|row| {
+                            row.account_id == *account
+                                && row.is_active()
+                                && (row.endpoint.as_deref() == Some(endpoint.as_str())
+                                    || row.name == name)
+                        })
+                        .and_then(|row| row.watchdog.as_ref())
+                        .filter(|w| w.armed && !w.cancelled)
+                        .and_then(WatchdogState::enforced_deadline_secs)
+                        .map(|deadline| deadline.saturating_sub(now_secs()))
+                };
+                if let Some(remaining) = current_remaining {
+                    if remaining > add_secs {
+                        return Err(Error::new(
+                            ErrorKind::ExtensionNotDue,
+                            format!(
+                                "watchdog still has {}m remaining (longer than the {}m extension); pass force/enforce_due=false to override",
+                                remaining / 60,
+                                add_secs / 60
+                            ),
+                        ));
+                    }
+                }
+            }
             let (previous, idle_timeout_secs) = self.update_ledger(ctx.key.mode, |ledger| {
                 let row = ledger.target_mut(account, name, Some(&endpoint));
                 if let Some(row) = row {

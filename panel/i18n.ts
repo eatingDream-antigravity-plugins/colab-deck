@@ -190,7 +190,33 @@ e.cli_error|~3CLI returned an error.|~3CLI 返回错误。
 ~6init|Couldn't start the panel. Reopen it.|面板启动失败，请重新打开。
 ~6no_tools|This panel can't run actions here.|当前环境不支持面板操作。
 ~6rpc|Something went wrong. Try again.|操作失败，请重试。
-mr2|More|更多`;
+mr2|More|更多
+wc0|Wait for GPU (min)|等待容量（分钟）
+drv|Drive connected|已挂载云端硬盘
+drw|Everything in this runtime can read and modify your ~b Drive.|此运行时中的所有代码均可读写你的 ~b 云端硬盘。
+drl|Open ~b consent|打开 ~b 授权
+drc|I allowed access|我已允许访问
+drh|~b Drive permission needed|需要 ~b 云端硬盘授权
+rx|Run code|运行代码
+rxl|Language|语言
+rxc|Code (runs in /content)|代码（在 /content 中运行）
+rxb|Run|执行
+rxs|Code runs|代码执行
+mp|Manage plugins|管理插件
+en0|Enabled|已启用
+ds0|Disabled|已禁用
+pin|Pinned|已固定
+upn|Pin|固定
+rld|Reload|重新加载
+rmp|Remove|移除
+ple|Plugin load errors|插件加载错误
+cpl|Community plugins|社区插件
+ma|All accounts|全部账号汇总
+pp|Pinned plugins|常用插件
+vok|Up to date|版本正常
+vold|Update recommended|建议升级
+ucli|{n} unmanaged CLI s~2(s) found|发现 {n} 个未托管的 CLI 会话
+s.succeeded|Succeeded|已成功`;
 
 export type Locale = "en" | "zh-CN";
 

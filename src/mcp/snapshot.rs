@@ -29,6 +29,12 @@ pub(super) const HW_RATE_KEYS: &[&str] = &[
     "high_mem_cu_per_hour",
     "measured",
     "high_mem_measured",
+    "tiers",
+    "high_mem_tiers",
+    "vram_gib",
+    "high_mem",
+    "source",
+    "measured_at_epoch",
 ];
 
 pub(super) const IDX_BACKEND_MODE: usize = 0;
@@ -51,7 +57,7 @@ pub(super) fn secret_has_mask_char(secrets: &[String]) -> bool {
 
 #[derive(Clone)]
 pub(super) struct SnapshotSections {
-    pub(super) entries: [(&'static str, Arc<Value>); 26],
+    pub(super) entries: [(&'static str, Arc<Value>); 32],
 }
 
 impl SnapshotSections {
@@ -63,7 +69,7 @@ impl SnapshotSections {
     }
 
     pub(super) fn to_private_value(&self) -> Value {
-        let mut map = Map::with_capacity(30);
+        let mut map = Map::with_capacity(36);
         for (k, v) in &self.entries {
             map.insert((*k).to_owned(), (**v).clone());
         }
@@ -71,7 +77,7 @@ impl SnapshotSections {
     }
 
     pub(super) fn to_public_value(&self, private_emails: &[String]) -> Value {
-        let mut map = Map::with_capacity(30);
+        let mut map = Map::with_capacity(36);
         let redact_usage = secrets_hit_keys(private_emails, USAGE_KEYS);
         let redact_hist = secrets_hit_keys(private_emails, HISTORY_KEYS);
         let redact_hw = secrets_hit_keys(private_emails, HW_RATE_KEYS);
@@ -90,7 +96,7 @@ impl SnapshotSections {
                     make_account_public(&mut val, private_emails);
                     maybe_redact(&mut val);
                 }
-                "accounts" => {
+                "accounts" | "account_summaries" => {
                     if let Some(arr) = val.as_array_mut() {
                         for account in arr {
                             make_account_public(account, private_emails);

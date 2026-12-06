@@ -730,10 +730,14 @@ impl ColabBackend for FlakyStopBackend {
             colab_found: true,
             colab_path: None,
             colab_version: Some("flaky-mock".into()),
+            colab_version_ok: Some(true),
             ssh_key_ready: true,
             adc_file_present: true,
             auth_mode: auth,
             backend: "flaky-mock".into(),
+            unadopted_cli_sessions: 0,
+            install_hint: String::new(),
+            login_hint: String::new(),
         }
     }
     fn sessions(
@@ -928,6 +932,7 @@ fn i2_bounded_model_local_lease_pending_stop_and_corrupt_ledger_emergency_stop()
         shape: "Standard".into(),
         variant: "GPU".into(),
         status: Some("RUNNING".into()),
+        region: None,
     }]);
     let cancel = CancelToken::new();
     // Phase A: backend disconnected -> stop_and_confirm returns Err (never Ok(true))
@@ -991,6 +996,8 @@ fn i2_bounded_model_local_lease_pending_stop_and_corrupt_ledger_emergency_stop()
         hardware: Some("G4".into()),
         gpu: None,
         vram_mib: None,
+        region: None,
+        drive_connected_at: None,
         policy: GuardPolicy::unlimited(),
         spend: SpendMeterState::new(1_796_000_000),
         watchdog: None,
@@ -1013,6 +1020,8 @@ fn i2_bounded_model_local_lease_pending_stop_and_corrupt_ledger_emergency_stop()
         hardware: Some("G4".into()),
         gpu: None,
         vram_mib: None,
+        region: None,
+        drive_connected_at: None,
         policy: GuardPolicy::unlimited(),
         spend: SpendMeterState::new(1_796_000_100),
         watchdog: None,
@@ -1032,6 +1041,7 @@ fn i2_bounded_model_local_lease_pending_stop_and_corrupt_ledger_emergency_stop()
         shape: "Standard".into(),
         variant: "GPU".into(),
         status: Some("RUNNING".into()),
+        region: None,
     };
     let live_old = mk_live("m-s-old-ep");
     let live_new = mk_live("m-s-new-ep");
@@ -1109,6 +1119,8 @@ fn i2_bounded_model_local_lease_pending_stop_and_corrupt_ledger_emergency_stop()
         hardware: Some("G4".into()),
         gpu: None,
         vram_mib: None,
+        region: None,
+        drive_connected_at: None,
         policy: GuardPolicy::unlimited(),
         spend: SpendMeterState::new(1_796_000_000),
         watchdog: None,
@@ -1683,6 +1695,8 @@ fn stamp_reload_symlink_recovery_ssr_isolation_and_mask_unredact() {
             high_mem: false,
             gpu: None,
             vram_mib: None,
+            region: None,
+            drive_connected_at: None,
             policy: GuardPolicy::unlimited(),
             spend: SpendMeterState::new(1_796_000_000),
             watchdog: None,

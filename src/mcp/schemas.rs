@@ -50,27 +50,33 @@ fn build_tool_registry() -> Value {
             {
                 "name": "colab_session_action",
                 "title": "Colab Session Action",
-                "description": "Provision a GPU/TPU/CPU runtime (default G4 with VM watchdog & optional min_vram_mib retry), stop a session, reap an unmanaged [?] orphan, restart kernel, or get browser URL.",
+                "description": "Provision a GPU/TPU/CPU runtime (default G4 with VM watchdog, capacity wait, & optional min_vram_mib retry), stop/reap runtimes (including cross-account stop), restart kernel, get browser URL, or run detached Python/Bash code.",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["action"],
                     "properties": {
                         "expected_backend_mode": mode_prop,
-                        "action": { "type": "string", "enum": ["provision", "cancel_provision", "stop", "reap_orphan", "restart_kernel", "url"] },
+                        "action": { "type": "string", "enum": ["provision", "cancel_provision", "stop", "reap_orphan", "restart_kernel", "url", "exec", "cancel_exec", "get_exec"] },
                         "session": { "type": "string" },
                         "name": opt_str,
                         "endpoint": opt_str,
                         "account_id": opt_str,
+                        "cross_account": { "type": "boolean", "description": "Allow stopping or reaping a runtime on a non-active saved account specified by account_id without switching accounts." },
+                        "preview": { "type": "boolean", "description": "Return a non-mutating preview (resolved hardware, burn-rate tiers, target runtime) instead of executing." },
                         "job_id": { "type": "string" },
                         "accelerator": { "type": "string", "enum": ["NONE", "T4", "L4", "G4", "A100", "H100", "V5E1", "V6E1"] },
                         "high_mem": { "type": "boolean" },
                         "min_vram_mib": { "type": ["integer", "null"], "maximum": 4294967295_u64 },
                         "max_attempts": { "type": "integer", "minimum": 1, "maximum": 8 },
+                        "wait_for_capacity_secs": { "type": ["integer", "null"], "minimum": 0, "maximum": 14400 },
                         "max_runtime_secs": { "type": ["integer", "null"], "minimum": 0 },
                         "idle_timeout_secs": { "type": ["integer", "null"], "minimum": 0 },
                         "max_spend_cu": { "type": ["number", "null"], "minimum": 0 },
-                        "min_balance_cu": { "type": ["number", "null"], "minimum": 0 }
+                        "min_balance_cu": { "type": ["number", "null"], "minimum": 0 },
+                        "language": { "type": "string", "enum": ["python", "bash"] },
+                        "code": { "type": "string" },
+                        "exec_id": { "type": "string" }
                     }
                 }
             },
@@ -98,7 +104,7 @@ fn build_tool_registry() -> Value {
             {
                 "name": "colab_deploy_action",
                 "title": "Colab Model & Plugin Deploy",
-                "description": "Search Hugging Face GGUF models, estimate GPU VRAM quantisation fit, or deploy/cancel a declarative VM plugin (default: llama-cpp).",
+                "description": "Search Hugging Face GGUF models, estimate GPU VRAM quantisation fit, deploy/preview/cancel a declarative VM plugin (llama-cpp, notebook-job, or custom), or confirm Google Drive consent.",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -107,10 +113,11 @@ fn build_tool_registry() -> Value {
                         "expected_backend_mode": mode_prop,
                         "account_id": opt_str,
                         "endpoint": opt_str,
-                        "action": { "type": "string", "enum": ["deploy", "cancel", "search_hf", "inspect_hf"] },
+                        "action": { "type": "string", "enum": ["deploy", "cancel", "search_hf", "inspect_hf", "confirm_drive"] },
                         "plugin_id": { "type": "string" },
                         "session": opt_str,
                         "stop_on_failure": { "type": ["boolean", "null"], "description": "Stop a newly created runtime on deploy failure if no other active deploy uses it. Defaults to false." },
+                        "preview": { "type": "boolean", "description": "Return a non-mutating deployment preview with resolved ports, Drive warning, and burn-rate estimates." },
                         "accelerator": { "type": "string" },
                         "inputs": { "type": "object" },
                         "query": { "type": "string" },
@@ -169,7 +176,7 @@ fn build_tool_registry() -> Value {
             },
             {
                 "name": "colab_app_plugins",
-                "description": "App-only plugin catalog, HF GGUF search/fit, install, deploy, and cancel.",
+                "description": "App-only plugin catalog, HF GGUF search/fit, install, hot-reload, deploy, Drive consent confirmation, and cancel.",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -178,10 +185,11 @@ fn build_tool_registry() -> Value {
                         "expected_backend_mode": mode_prop,
                         "account_id": opt_str,
                         "endpoint": opt_str,
-                        "action": { "type": "string", "enum": ["list", "search_hf", "inspect_hf", "install_dir", "install_git", "remove", "deploy", "cancel_run"] },
+                        "action": { "type": "string", "enum": ["list", "search_hf", "inspect_hf", "install_dir", "install_git", "remove", "deploy", "cancel_run", "confirm_drive", "reload"] },
                         "plugin_id": { "type": "string" },
                         "session": opt_str,
                         "stop_on_failure": { "type": ["boolean", "null"], "description": "Stop a newly created runtime on deploy failure if no other active deploy uses it. Defaults to false." },
+                        "preview": { "type": "boolean" },
                         "accelerator": { "type": "string" },
                         "inputs": { "type": "object" },
                         "query": { "type": "string" },
@@ -206,7 +214,8 @@ fn build_tool_registry() -> Value {
                         "action": { "type": "string", "enum": ["extend", "cancel", "arm"] },
                         "endpoint": opt_str,
                         "account_id": opt_str,
-                        "hours": { "type": "number", "minimum": 0.25, "maximum": 24 }
+                        "hours": { "type": "number", "minimum": 0.25, "maximum": 24 },
+                        "enforce_due": { "type": "boolean" }
                     }
                 },
                 "_meta": app_only
