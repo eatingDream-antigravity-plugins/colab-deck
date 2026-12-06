@@ -721,29 +721,8 @@ fn cmd_exec(args: &[String], coord: &Arc<ColabCoordinator>) -> Result<Value> {
     let _ = coord.refresh(true);
     let ctx = coord.pin_action_context(Some(&session), None, None, None, false)?;
     let run = coord.start_code_exec_in(ctx, &session, language, payload)?;
-    let deadline = Instant::now() + Duration::from_secs(3600);
-    loop {
-        if let Some(current) = coord.get_code_exec(&run.exec_id) {
-            if current.state != "running" {
-                if current.state == "succeeded" {
-                    return Ok(json!({ "exec": current }));
-                }
-                return Err(Error::new(
-                    ErrorKind::CodeFailed,
-                    current
-                        .error
-                        .unwrap_or_else(|| format!("code run ended with state {}", current.state)),
-                ));
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::new(
-                ErrorKind::ExecTimeout,
-                "timed out waiting for detached code run",
-            ));
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    let finished = coord.wait_for_code_exec(&run.exec_id, Duration::from_secs(3600))?;
+    Ok(json!({ "exec": finished }))
 }
 
 const RUN_CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);

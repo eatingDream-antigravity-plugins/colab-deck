@@ -193,6 +193,8 @@ pub(super) struct ManagedCodeRun {
     pub(super) info: CodeRunInfo,
     pub(super) cancel: CancelToken,
     pub(super) worker_active: bool,
+    pub(super) needs_recovery_check: bool,
+    pub(super) output_offset: u64,
 }
 
 impl ManagedRun {
@@ -264,6 +266,7 @@ pub(super) struct CoordinatorState {
     // Mock endpoints exist only inside this process.
     pub(super) mock_endpoint_gates: BTreeMap<String, Arc<Mutex<()>>>,
     pub(super) reservations: BTreeMap<AccountKey, BTreeSet<String>>,
+    pub(super) code_run_reservations: BTreeMap<AccountKey, usize>,
     pub(super) jobs: Versioned<Vec<ManagedJob>>,
     pub(super) runs: Versioned<Vec<ManagedRun>>,
     pub(super) code_runs: Versioned<Vec<ManagedCodeRun>>,

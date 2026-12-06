@@ -12,7 +12,7 @@ use crate::util::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -217,6 +217,23 @@ pub struct LedgerData {
     pub rate_attribution: BTreeMap<String, RateAttribution>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deployments: BTreeMap<String, DeployEndpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_runs: Vec<PersistedCodeRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedCodeRun {
+    pub exec_id: String,
+    pub account_id: String,
+    pub session: String,
+    pub endpoint: String,
+    pub language: String,
+    pub code_bytes: usize,
+    pub started_at_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_file: Option<String>,
+    #[serde(default)]
+    pub cancel_requested: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -543,6 +560,24 @@ pub(crate) struct SessionLease {
     _lock: File,
 }
 
+/// Cross-process per-run advisory lease (`<data_dir>/code_exec_claims/<exec_id>.lock`).
+/// Released automatically on drop or process crash.
+pub(crate) struct CodeRunLease {
+    _lock: File,
+}
+
+fn valid_code_claim_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
 impl SessionLedger {
     pub fn new(data_dir: &Path) -> Self {
         Self {
@@ -599,6 +634,8 @@ impl SessionLedger {
             rate_attribution: BTreeMap<&'a str, &'a RateAttribution>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             deployments: &'a BTreeMap<String, DeployEndpoint>,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            code_runs: &'a [PersistedCodeRun],
         }
 
         let _lock = lock_file(&self.path.with_extension("lock"))?;
@@ -640,6 +677,7 @@ impl SessionLedger {
             observed_unmanaged: observed,
             rate_attribution: attribution,
             deployments: &data.deployments,
+            code_runs: &data.code_runs,
         };
         let encoded = serde_json::to_vec(&merged)?;
         if raw.as_deref() != Some(encoded.as_slice()) {
@@ -749,6 +787,112 @@ impl SessionLedger {
             _directory: directory,
             _lock: lock,
         })
+    }
+
+    fn code_exec_claims_dir(&self) -> PathBuf {
+        self.path.with_file_name("code_exec_claims")
+    }
+
+    /// Try to acquire an exclusive cross-process lease for `exec_id`.
+    /// Returns `Ok(None)` when another active worker/process already holds the lease.
+    pub(crate) fn try_claim_code_run(&self, exec_id: &str) -> Result<Option<CodeRunLease>> {
+        if !valid_code_claim_id(exec_id) {
+            return Err(Error::invalid("exec_id", "invalid code execution id"));
+        }
+        if let Some(parent) = self.path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        let claims_dir = self.code_exec_claims_dir();
+        ensure_private_dir(&claims_dir)?;
+        let path = claims_dir.join(format!("{exec_id}.lock"));
+        for _ in 0..3 {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+                #[cfg(target_os = "linux")]
+                options.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+                #[cfg(target_os = "macos")]
+                options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+            }
+            let file = options.open(&path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(Error::invalid("lock", "lock target must be a regular file"));
+            }
+            match file.try_lock() {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let same_inode = fs::symlink_metadata(&path).is_ok_and(|cur| {
+                            cur.is_file() && cur.dev() == meta.dev() && cur.ino() == meta.ino()
+                        });
+                        if !same_inode {
+                            continue;
+                        }
+                    }
+                    return Ok(Some(CodeRunLease { _lock: file }));
+                }
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Prune unlocked claim files for runs that are no longer present in the ledger.
+    pub(crate) fn prune_code_run_claims(&self) -> Result<()> {
+        let claims_dir = self.code_exec_claims_dir();
+        let entries = match fs::read_dir(&claims_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let active: BTreeSet<String> = self
+            .load()?
+            .code_runs
+            .into_iter()
+            .map(|r| r.exec_id)
+            .collect();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(exec_id) = name_str.strip_suffix(".lock") else {
+                continue;
+            };
+            if active.contains(exec_id) {
+                continue;
+            }
+            let path = entry.path();
+            let mut options = OpenOptions::new();
+            options.read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                #[cfg(target_os = "linux")]
+                options.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+                #[cfg(target_os = "macos")]
+                options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+            }
+            let file = match options.open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => continue,
+            };
+            if !file.metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            if file.try_lock().is_ok() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -972,5 +1116,85 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(explicit_true.batch, Some(true));
+    }
+
+    #[test]
+    fn persisted_code_runs_serde_roundtrip_is_backward_compatible() {
+        // Legacy ledger without `code_runs` deserializes cleanly.
+        let legacy: LedgerData =
+            serde_json::from_str(r#"{"sessions":[],"hardware_rates":{}}"#).unwrap();
+        assert!(legacy.code_runs.is_empty());
+        let encoded_empty = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !encoded_empty.contains("code_runs"),
+            "empty code_runs must be omitted from serialized ledger"
+        );
+
+        // Legacy entry without optional `output_file` / `cancel_requested` defaults safely.
+        let minimal: PersistedCodeRun = serde_json::from_value(serde_json::json!({
+            "exec_id": "exec-1-2",
+            "account_id": "adc",
+            "session": "c-g4-train",
+            "endpoint": "m-s-demo",
+            "language": "bash",
+            "code_bytes": 18,
+            "started_at_secs": 1700000100_u64
+        }))
+        .unwrap();
+        assert_eq!(minimal.output_file, None);
+        assert!(!minimal.cancel_requested);
+
+        // Full roundtrip through SessionLedger::save + load preserves code_runs.
+        let root = PrivateDir::new(&std::env::temp_dir(), "ledger-code-runs").unwrap();
+        let store = SessionLedger::new(root.path());
+        let mut ledger = LedgerData::default();
+        let full = PersistedCodeRun {
+            exec_id: "exec-9-1".into(),
+            account_id: "adc".into(),
+            session: "c-g4-train".into(),
+            endpoint: "m-s-ep1".into(),
+            language: "python".into(),
+            code_bytes: 42,
+            started_at_secs: 1700000200,
+            output_file: Some("/root/.colab-mcp/code/exec-9-1/output.log".into()),
+            cancel_requested: true,
+        };
+        ledger.code_runs.push(minimal.clone());
+        ledger.code_runs.push(full.clone());
+        store.save(&ledger).unwrap();
+
+        let reloaded = store.load().unwrap();
+        assert_eq!(reloaded.code_runs, vec![minimal, full]);
+    }
+
+    #[test]
+    fn code_run_lease_blocks_competing_claims_and_prunes_unlocked_terminal_files() {
+        let root = PrivateDir::new(&std::env::temp_dir(), "code-run-lease").unwrap();
+        let store = SessionLedger::new(root.path());
+
+        let lease_a = store
+            .try_claim_code_run("exec-a")
+            .unwrap()
+            .expect("first claim must succeed");
+        assert!(
+            store.try_claim_code_run("exec-a").unwrap().is_none(),
+            "competing claim must return None while lease is held"
+        );
+
+        let lease_b = store
+            .try_claim_code_run("exec-b")
+            .unwrap()
+            .expect("independent run claim must succeed");
+        drop(lease_b);
+
+        // Neither exec-a nor exec-b is in ledger: prune must keep locked exec-a and delete unlocked exec-b.
+        store.prune_code_run_claims().unwrap();
+        let claims_dir = root.path().join("code_exec_claims");
+        assert!(claims_dir.join("exec-a.lock").exists());
+        assert!(!claims_dir.join("exec-b.lock").exists());
+
+        drop(lease_a);
+        store.prune_code_run_claims().unwrap();
+        assert!(!claims_dir.join("exec-a.lock").exists());
     }
 }
