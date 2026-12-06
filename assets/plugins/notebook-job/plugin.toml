@@ -79,6 +79,7 @@ ko = "VM의 결과 서버 포트"
 
 [run]
 script = "worker.py"
+batch = true
 
 [[stages]]
 id = "fetch"

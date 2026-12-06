@@ -184,6 +184,7 @@ pub(super) struct ManagedRun {
     pub(super) worker_active: bool,
     pub(super) needs_recovery_check: bool,
     pub(super) had_secrets: bool,
+    pub(super) batch: bool,
 }
 
 #[derive(Clone)]

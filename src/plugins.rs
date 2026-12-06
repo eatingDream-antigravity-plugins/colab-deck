@@ -160,6 +160,8 @@ impl InputSpec {
 #[serde(deny_unknown_fields)]
 pub struct RunSpec {
     pub script: String,
+    #[serde(default)]
+    pub batch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1039,11 +1041,13 @@ mod tests {
             .find(|p| p.manifest.id == "llama-cpp")
             .expect("bundled llama-cpp");
         assert!(llama.bundled);
+        assert!(!llama.manifest.run.batch);
         let nb = list
             .iter()
             .find(|p| p.manifest.id == "notebook-job")
             .expect("bundled notebook-job");
         assert!(nb.bundled);
+        assert!(nb.manifest.run.batch);
 
         let mut vals = BTreeMap::new();
         vals.insert(
