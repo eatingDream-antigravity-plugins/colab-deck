@@ -360,7 +360,6 @@ impl ColabBackend for RealCliBackend {
                 let is_503 = out.stderr.lines().chain(out.stdout.lines()).any(|line| {
                     let t = line.trim_start();
                     t.starts_with("[colab] Backend returned HTTP 503 while allocating ")
-                        || t.contains("503 Server Error")
                 });
                 let is_412_or_400 = out.stderr.lines().chain(out.stdout.lines()).any(|line| {
                     let t = line.trim_start();

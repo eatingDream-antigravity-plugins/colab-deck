@@ -131,7 +131,7 @@ impl ColabCoordinator {
                 &cred_env,
                 &self.drive_consents,
                 &on_step,
-                &record_drive,
+                &|| {},
                 cancel,
             )?;
             record_drive();
@@ -186,16 +186,93 @@ impl ColabCoordinator {
         };
         let pinned = pin.path().join("sessions.json");
         let rid = run.info.run_id.clone();
-        let result = self
-            .poll_deploy_until_ready(run, &pinned, &[], run.had_secrets)
-            .and_then(|_| self.finalize_deploy_endpoints(run, &endpoint));
+        let poll_res = self.poll_deploy_until_ready(run, &pinned, &[], run.had_secrets);
+        let poll_succeeded = poll_res.is_ok();
+        let result = poll_res.and_then(|_| self.finalize_deploy_endpoints(run, &endpoint));
         if let Err(error) = result {
-            let cancelled = run.cancel.is_cancelled();
-            let cleanup = if cancelled {
-                self.cleanup_run(run, false)
-            } else {
-                self.release_deploy_lease(run.context.key.mode, &endpoint, &rid)
+            for ep in &mut run.info.endpoints {
+                if let Some(id) = ep.tunnel_id.take() {
+                    self.tunnels.close(id);
+                }
+                ep.local_url = None;
+            }
+            let is_transient_poll = !poll_succeeded
+                && matches!(
+                    error.kind,
+                    ErrorKind::ConnectionLost
+                        | ErrorKind::ExecTimeout
+                        | ErrorKind::Http
+                        | ErrorKind::Io
+                        | ErrorKind::SshBusy
+                );
+            let mut cancelled = {
+                let mut state = self.state.lock().unwrap();
+                let cancel_claimed = run.cancel.is_cancelled()
+                    || state
+                        .runs
+                        .iter()
+                        .find(|e| e.info.run_id == rid)
+                        .is_some_and(|e| e.info.state == "cancelling");
+                if !cancel_claimed && is_transient_poll {
+                    if let Some(entry) = state
+                        .runs
+                        .make_mut()
+                        .iter_mut()
+                        .find(|e| e.info.run_id == rid)
+                    {
+                        entry.worker_active = false;
+                        if entry.info.state == "running" {
+                            entry.needs_recovery_check = true;
+                            entry.info.message = format!(
+                                "Recovered deployment poll interrupted ({}); will retry on next refresh.",
+                                error.message
+                            );
+                        }
+                    }
+                    drop(state);
+                    self.publish();
+                    return;
+                }
+                cancel_claimed
             };
+            if !cancelled {
+                let lease_res = self.release_deploy_lease(run.context.key.mode, &endpoint, &rid);
+                let mut state = self.state.lock().unwrap();
+                let cancel_claimed = run.cancel.is_cancelled()
+                    || state
+                        .runs
+                        .iter()
+                        .find(|e| e.info.run_id == rid)
+                        .is_some_and(|e| e.info.state == "cancelling");
+                if cancel_claimed {
+                    cancelled = true;
+                } else {
+                    if let Some(entry) = state
+                        .runs
+                        .make_mut()
+                        .iter_mut()
+                        .find(|e| e.info.run_id == rid)
+                    {
+                        entry.worker_active = false;
+                        if entry.info.state != "stopped" {
+                            entry.info.state = if lease_res.is_err() {
+                                "cancel_failed"
+                            } else {
+                                "failed"
+                            }
+                            .into();
+                            entry.info.message = error.message;
+                            if entry.info.state != "cancel_failed" {
+                                entry.pinned = None;
+                            }
+                        }
+                    }
+                    drop(state);
+                    self.publish();
+                    return;
+                }
+            }
+            let cleanup = self.cleanup_run(run, false);
             self.update_run(&rid, |entry| {
                 entry.worker_active = false;
                 if entry.info.state == "stopped" {
@@ -209,7 +286,10 @@ impl ColabCoordinator {
                     "failed"
                 }
                 .into();
-                entry.info.message = error.message;
+                entry.info.message = match cleanup {
+                    Ok(()) => "Cancelled".into(),
+                    Err(err) => err.message,
+                };
                 if entry.info.state != "cancel_failed" {
                     entry.pinned = None;
                 }

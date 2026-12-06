@@ -250,7 +250,11 @@ def read_gguf_header(repo, path, nbytes=16 * 1024 * 1024):
 
 def pick_mmproj(mmproj_files, requested=None):
     req = (MMPROJ if requested is None else requested).strip()
-    if req.lower() == "none" or not mmproj_files:
+    if req.lower() == "none":
+        return None
+    if not mmproj_files:
+        if req.lower() != "auto":
+            raise RuntimeError(f"No vision projector (mmproj) matches {req!r}")
         return None
     cands = list(mmproj_files)
     if req.lower() != "auto":
@@ -282,6 +286,8 @@ def parse_extra_args(raw):
         raise RuntimeError(f"Invalid extra_args syntax: {exc}") from None
     for tok in tokens:
         flag = tok.split("=", 1)[0]
+        if flag.startswith("--"):
+            flag = flag.replace("_", "-")
         if flag in FORBIDDEN_EXTRA_FLAGS:
             raise RuntimeError(f"extra_args cannot override {flag}")
     return tokens
@@ -335,32 +341,40 @@ def pick_gguf_files(repo, vram_mib, requested_quant):
 
     mm_choice = pick_mmproj(mmproj_files)
     mm_size = mm_choice[1] if mm_choice else 0
-    header = read_gguf_header(repo, variants[-1]["files"][0][0])
-    kvb, model_ctx, has_mtp = kv_params(header)
-    kvb = kvb or FALLBACK_KV_BYTES_PER_TOKEN
-
-    if CTX > 0:
-        ctx_ladder = [CTX]
-    else:
-        mx = int(model_ctx) if isinstance(model_ctx, int) and model_ctx > 0 else FALLBACK_CTX
-        ctx_ladder, c = [mx], mx
-        while c // 2 >= MIN_AUTO_CTX:
-            c //= 2
-            ctx_ladder.append(c)
-
     kv_candidates = [KV] if KV in ("f16", "q8_0", "q4_0") else ["f16", "q8_0"]
     budget_mib = vram_mib * BUDGET_FRACTION
+    header_cache = {}
+
+    def variant_meta(v):
+        first_shard = v["files"][0][0]
+        if first_shard not in header_cache:
+            hdr = read_gguf_header(repo, first_shard)
+            v_kvb, v_model_ctx, v_has_mtp = kv_params(hdr)
+            v_kvb = v_kvb or FALLBACK_KV_BYTES_PER_TOKEN
+            if CTX > 0:
+                v_ladder = [CTX]
+            else:
+                mx = int(v_model_ctx) if isinstance(v_model_ctx, int) and v_model_ctx > 0 else FALLBACK_CTX
+                v_ladder, c = [mx], mx
+                while c // 2 >= MIN_AUTO_CTX:
+                    c //= 2
+                    v_ladder.append(c)
+            header_cache[first_shard] = (v_kvb, v_ladder, v_has_mtp)
+        return header_cache[first_shard]
 
     def try_fit(v, ctx):
+        v_kvb, v_ladder, v_has_mtp = variant_meta(v)
+        if ctx not in v_ladder:
+            return None
         for kv in kv_candidates:
-            est = estimate_mib(v["size"], mm_size, kvb, ctx, kv)
+            est = estimate_mib(v["size"], mm_size, v_kvb, ctx, kv)
             if est <= budget_mib:
                 return {
                     **v,
                     "kv": kv,
                     "ctx": ctx,
                     "mmproj": mm_choice,
-                    "has_mtp": has_mtp,
+                    "has_mtp": v_has_mtp,
                     "estimate_mib": int(est + 0.999),
                     "budget_mib": int(budget_mib),
                 }
@@ -369,11 +383,12 @@ def pick_gguf_files(repo, vram_mib, requested_quant):
     if requested_quant.lower() != "auto":
         for v in variants:
             if v["quant"].lower() == requested_quant.lower():
-                for ctx in ctx_ladder:
+                _, v_ladder, v_has_mtp = variant_meta(v)
+                for ctx in v_ladder:
                     fitted = try_fit(v, ctx)
                     if fitted:
                         return fitted
-                return {**v, "kv": kv_candidates[-1], "ctx": ctx_ladder[-1], "mmproj": mm_choice, "has_mtp": has_mtp}
+                return {**v, "kv": kv_candidates[-1], "ctx": v_ladder[-1], "mmproj": mm_choice, "has_mtp": v_has_mtp}
         return None
 
     quantised = [v for v in variants if v["quant"] not in FULL_PRECISION] or variants
@@ -383,18 +398,21 @@ def pick_gguf_files(repo, vram_mib, requested_quant):
         if not (v["quant"][3:] if v["quant"].startswith("UD-") else v["quant"]).startswith(LOW_BIT_PREFIXES)
     ]
     for tier in (normal, quantised):
-        for ctx in ctx_ladder:
-            for v in tier:
+        viable = [v for v in tier if estimate_mib(v["size"], mm_size, 0, 0, kv_candidates[-1]) <= budget_mib]
+        ctx_levels = sorted({c for v in viable for c in variant_meta(v)[1]}, reverse=True)
+        for ctx in ctx_levels:
+            for v in viable:
                 fitted = try_fit(v, ctx)
                 if fitted:
                     return fitted
     fallback = quantised[-1]
+    _, fb_ladder, fb_has_mtp = variant_meta(fallback)
     return {
         **fallback,
         "kv": kv_candidates[-1],
-        "ctx": ctx_ladder[-1],
+        "ctx": fb_ladder[-1],
         "mmproj": mm_choice,
-        "has_mtp": has_mtp,
+        "has_mtp": fb_has_mtp,
     }
 
 
@@ -827,7 +845,9 @@ def main():
             key_file.unlink()
 
         used = gpu_used_mib()
-        if gpu_name and used is not None and used < 512:
+        model_mib = int(chosen.get("size", 0) / (1024 * 1024))
+        min_vram_guard = min(512, max(64, model_mib // 2)) if model_mib > 0 else 512
+        if gpu_name and used is not None and used < min_vram_guard:
             raise RuntimeError(
                 f"llama-server started but uses only {used} MiB VRAM; refusing silent CPU fallback"
             )

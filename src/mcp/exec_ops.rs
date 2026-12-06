@@ -83,23 +83,6 @@ impl ColabCoordinator {
     ) -> Result<CodeRunInfo> {
         validate_code_payload(&code)?;
         let live = self.live_named_session(&ctx, session, &self.shutdown)?;
-        let running_count = {
-            let state = self.state.lock().unwrap();
-            state
-                .code_runs
-                .iter()
-                .filter(|r| r.context.key == ctx.key && r.info.state == "running")
-                .count()
-        };
-        if running_count >= RUNNING_CODE_LIMIT {
-            return Err(Error::new(
-                ErrorKind::CodeLimitReached,
-                format!(
-                    "{RUNNING_CODE_LIMIT} code runs are already active; wait for one to finish or cancel one"
-                ),
-            ));
-        }
-
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let exec_id = format!("exec-{}-{}-{seq}", std::process::id(), now_millis());
         let info = CodeRunInfo {
@@ -126,11 +109,27 @@ impl ColabCoordinator {
         };
         {
             let mut state = self.state.lock().unwrap();
+            let running_count = state
+                .code_runs
+                .iter()
+                .filter(|r| r.context.key == ctx.key && r.info.state == "running")
+                .count();
+            if running_count >= RUNNING_CODE_LIMIT {
+                return Err(Error::new(
+                    ErrorKind::CodeLimitReached,
+                    format!(
+                        "{RUNNING_CODE_LIMIT} code runs are already active; wait for one to finish or cancel one"
+                    ),
+                ));
+            }
             let list = state.code_runs.make_mut();
             list.retain(|r| r.context.key != ctx.key || r.info.state == "running");
-            if list.len() > 20 {
-                let excess = list.len() - 20;
-                list.drain(..excess);
+            while list.len() >= 20 {
+                if let Some(pos) = list.iter().position(|r| r.info.state != "running") {
+                    list.remove(pos);
+                } else {
+                    break;
+                }
             }
             list.push(managed);
         }
@@ -254,11 +253,11 @@ impl ColabCoordinator {
         let mut failed_asks = 0u32;
         let mut reads_at_once = 0u32;
         let mut stop_sent = false;
+        let mut stop_attempts = 0u32;
         let mut stop_signalled = false;
 
         loop {
             if cancel.is_cancelled() && !stop_sent {
-                stop_sent = true;
                 match cancel_code_run(
                     ctx.backend.as_ref(),
                     &ctx.key.id,
@@ -267,7 +266,10 @@ impl ColabCoordinator {
                     &session,
                     &exec_id,
                 ) {
-                    Ok(sig) => stop_signalled = sig,
+                    Ok(sig) => {
+                        stop_sent = true;
+                        stop_signalled = sig;
+                    }
                     Err(err) if err.kind == ErrorKind::SessionGone => {
                         self.finish_code_run(
                             &exec_id,
@@ -277,7 +279,18 @@ impl ColabCoordinator {
                         );
                         return;
                     }
-                    Err(_) => {}
+                    Err(err) => {
+                        stop_attempts += 1;
+                        if !passes_transient(err.kind) || stop_attempts >= FAILED_ASKS {
+                            self.finish_code_run(
+                                &exec_id,
+                                "failed",
+                                None,
+                                Some(format!("Cancel request failed: {}", err.message)),
+                            );
+                            return;
+                        }
+                    }
                 }
             }
 
@@ -300,7 +313,21 @@ impl ColabCoordinator {
                 Err(err) => {
                     failed_asks += 1;
                     if passes_transient(err.kind) && failed_asks < FAILED_ASKS {
-                        let _ = wait_for(&cancel, Duration::from_secs(CODE_POLL_SECS));
+                        let wait_token = if cancel.is_cancelled() {
+                            &self.shutdown
+                        } else {
+                            &cancel
+                        };
+                        let _ = wait_for(wait_token, Duration::from_secs(CODE_POLL_SECS));
+                        if self.shutdown.is_cancelled() {
+                            self.finish_code_run(
+                                &exec_id,
+                                "cancelled",
+                                None,
+                                Some("Coordinator shutting down".into()),
+                            );
+                            return;
+                        }
                         continue;
                     }
                     self.finish_code_run(&exec_id, "failed", None, Some(err.message));
@@ -325,6 +352,14 @@ impl ColabCoordinator {
             if poll.running {
                 if !cancel.is_cancelled() {
                     let _ = wait_for(&cancel, Duration::from_secs(CODE_POLL_SECS));
+                } else if wait_for(&self.shutdown, Duration::from_secs(CODE_POLL_SECS)).is_err() {
+                    self.finish_code_run(
+                        &exec_id,
+                        "cancelled",
+                        poll.exit_code,
+                        Some("Coordinator shutting down".into()),
+                    );
+                    return;
                 }
                 continue;
             }
@@ -365,9 +400,12 @@ impl ColabCoordinator {
     ) -> Result<bool> {
         validate_exec_id(exec_id)?;
         let state = self.state.lock().unwrap();
-        verify_backend_mode(mode, state.settings.backend_mode)?;
+        let active = state.active_key();
+        verify_backend_mode(mode, active.mode)?;
+        let expected_mode = Some(mode.unwrap_or(active.mode));
+        let expected_account = Some(account.unwrap_or(&active.id));
         if let Some(run) = state.code_runs.iter().find(|r| r.info.exec_id == exec_id) {
-            verify_target_account(mode, account, &run.context.key)?;
+            verify_target_account(expected_mode, expected_account, &run.context.key)?;
             if run.info.state == "running" {
                 run.cancel.cancel();
                 return Ok(true);

@@ -113,6 +113,9 @@ impl Error {
         if low.contains("watchdog") && (low.contains("confirm") || low.contains("rollback")) {
             return "watchdog_unconfirmed";
         }
+        if self.kind == ErrorKind::CodeLimitReached {
+            return "code_limit";
+        }
         if low.contains("already exists")
             || low.contains("already active")
             || low.contains("already tracked")
@@ -347,6 +350,13 @@ mod tests {
             (
                 Error::invalid("repo", "no GGUF files in org/model"),
                 "no_gguf",
+            ),
+            (
+                Error::new(
+                    ErrorKind::CodeLimitReached,
+                    "4 code runs are already active; wait for one to finish",
+                ),
+                "code_limit",
             ),
         ];
         for (err, expected_kind) in cases {

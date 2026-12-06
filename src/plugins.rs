@@ -555,8 +555,33 @@ impl PluginStore {
         names.sort();
         for name in names {
             let dir = root.join(&name);
-            for file in ["plugin.toml", "worker.py", "worker.sh"] {
-                let p = dir.join(file);
+            let mut files = vec![
+                "plugin.toml".to_owned(),
+                "worker.py".to_owned(),
+                "worker.sh".to_owned(),
+            ];
+            if let Ok(src) = fs::read_to_string(dir.join("plugin.toml")) {
+                if let Ok(val) = toml::from_str::<toml::Value>(&src) {
+                    if let Some(script) = val
+                        .get("run")
+                        .and_then(|r| r.get("script"))
+                        .and_then(toml::Value::as_str)
+                    {
+                        if !script.is_empty()
+                            && !script.contains('/')
+                            && !script.contains('\\')
+                            && script != "."
+                            && script != ".."
+                            && !files.iter().any(|f| f == script)
+                        {
+                            files.push(script.to_owned());
+                        }
+                    }
+                }
+            }
+            files.sort();
+            for file in files {
+                let p = dir.join(&file);
                 if let Ok(meta) = fs::symlink_metadata(&p) {
                     let mt = meta
                         .modified()
@@ -564,6 +589,9 @@ impl PluginStore {
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map_or(0, |d| d.as_nanos() as i128);
                     out.push((format!("{name}/{file}"), mt, meta.len()));
+                } else if file != "worker.py" && file != "worker.sh" {
+                    // Record missing declared manifest/script so adding it later triggers reload.
+                    out.push((format!("{name}/{file}"), -1, 0));
                 }
             }
             if let Ok(meta) = fs::symlink_metadata(&dir) {

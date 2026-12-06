@@ -318,20 +318,25 @@ print("{RESULT_MARKER}" + json.dumps({{"status": st, "alive": alive, "log": log,
         .ok_or_else(|| Error::new(ErrorKind::Parse, "plugin poll returned no JSON"))?;
     let mut parsed = parse_run_status(reply, secrets);
     if withhold_unscrubbed {
-        parsed.outputs.clear();
-        parsed.log_tail = vec![
-            "Recovered run output withheld after restart because its secret inputs are no longer in host memory."
-                .into(),
-        ];
-        if parsed.state == "running" {
-            parsed.message = "Running (recovered; secret-bearing log output withheld)".into();
-        } else if parsed.state == "ready" {
-            parsed.message = "Ready (recovered)".into();
-        } else {
-            parsed.message = "Failed (recovered; secret-bearing log output withheld)".into();
-        }
+        apply_withhold_policy(&mut parsed);
     }
     Ok(parsed)
+}
+
+pub(super) fn apply_withhold_policy(parsed: &mut RunStatus) {
+    parsed.stage = None;
+    parsed.outputs.clear();
+    parsed.log_tail = vec![
+        "Recovered run output withheld after restart because its secret inputs are no longer in host memory."
+            .into(),
+    ];
+    if parsed.state == "running" {
+        parsed.message = "Running (recovered; secret-bearing log output withheld)".into();
+    } else if parsed.state == "ready" {
+        parsed.message = "Ready (recovered)".into();
+    } else {
+        parsed.message = "Failed (recovered; secret-bearing log output withheld)".into();
+    }
 }
 
 pub(super) fn parse_run_status(mut v: Value, secrets: &[String]) -> RunStatus {
@@ -406,5 +411,33 @@ pub(super) fn parse_run_status(mut v: Value, secrets: &[String]) -> RunStatus {
         .into(),
         outputs: BTreeMap::new(),
         log_tail: lines,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn withhold_policy_clears_stage_outputs_message_and_log_tail() {
+        let mut status = parse_run_status(
+            serde_json::json!({
+                "alive": true,
+                "status": {
+                    "state": "running",
+                    "stage": "leaked-secret-stage",
+                    "message": "secret token value",
+                    "outputs": { "k": "secret" }
+                },
+                "log": "raw secret log"
+            }),
+            &[],
+        );
+        assert_eq!(status.stage.as_deref(), Some("leaked-secret-stage"));
+        apply_withhold_policy(&mut status);
+        assert_eq!(status.stage, None);
+        assert!(status.outputs.is_empty());
+        assert!(!status.message.contains("secret token"));
+        assert!(!status.log_tail.join("\n").contains("raw secret log"));
     }
 }
