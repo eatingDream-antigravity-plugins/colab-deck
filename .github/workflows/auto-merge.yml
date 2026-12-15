@@ -288,6 +288,7 @@ jobs:
                     mergeable
                     mergeStateStatus
                     baseRefName
+                    baseRefOid
                     headRefName
                     headRefOid
                     headRepository { nameWithOwner }
@@ -486,12 +487,24 @@ jobs:
                 if (rpWorkflow) {
                   const rpRunsRes = await ghRest(`/repos/${repo}/actions/workflows/${rpWorkflow.id}/runs?branch=main&per_page=5`);
                   if (rpRunsRes.ok) {
-                    const rpRunning = (rpRunsRes.data?.workflow_runs || []).some(
+                    const rpRuns = rpRunsRes.data?.workflow_runs || [];
+                    const rpRunning = rpRuns.some(
                       (r) => r.status !== "completed" && String(r.id) !== currentRunId,
                     );
                     if (rpRunning) {
                       return { allow: false, reason: "Release Please workflow is currently running on main" };
                     }
+                    const isBehindNow = (pr.mergeStateStatus || "").toUpperCase() === "BEHIND";
+                    if (isBehindNow && pr.baseRefOid) {
+                      const rpDoneOnHead = rpRuns.some(
+                        (r) => r.status === "completed" && r.conclusion === "success" && r.head_sha === pr.baseRefOid,
+                      );
+                      if (!rpDoneOnHead) {
+                        return { allow: false, reason: "waiting for Release Please run on latest main head before updating BEHIND release PR" };
+                      }
+                    }
+                  } else if ((pr.mergeStateStatus || "").toUpperCase() === "BEHIND") {
+                    return { allow: false, reason: "unable to verify Release Please runs before updating BEHIND release PR" };
                   }
                 }
               }
@@ -541,10 +554,6 @@ jobs:
                 continue;
               }
               const isBehind = (pr.mergeStateStatus || "").toUpperCase() === "BEHIND";
-              if (isBehind && verdict.lane === "release-please") {
-                console.log(`PR #${pr.number} is BEHIND; waiting for Release Please to refresh branch.`);
-                continue;
-              }
               if (isBehind && updatedBehindInPass) {
                 console.log(`PR #${pr.number} is BEHIND; deferring branch update until earlier updated PR lands.`);
                 continue;
@@ -552,10 +561,6 @@ jobs:
               const { token: mergeToken, revoke } = await mintRepoAppToken();
               try {
                 const tryUpdateBehindBranch = async (why) => {
-                  if (verdict.lane === "release-please") {
-                    console.log(`PR #${pr.number} is BEHIND (${why}); waiting for Release Please to refresh branch.`);
-                    return true;
-                  }
                   if (updatedBehindInPass) {
                     console.log(`PR #${pr.number} is BEHIND (${why}); deferring branch update until earlier updated PR lands.`);
                     return true;
