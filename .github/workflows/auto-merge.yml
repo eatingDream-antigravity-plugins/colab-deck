@@ -286,6 +286,7 @@ jobs:
                     body
                     isDraft
                     mergeable
+                    mergeStateStatus
                     baseRefName
                     headRefName
                     headRefOid
@@ -531,6 +532,7 @@ jobs:
             });
             let waitThreads = false;
             let mergedSiblingInPass = false;
+            let updatedBehindInPass = false;
             for (const pr of prs) {
               const verdict = await evaluatePr(pr, prs, mergedSiblingInPass);
               console.log(`PR #${pr.number} (${pr.headRefName} @ ${pr.headRefOid?.slice(0, 7)}): allow=${verdict.allow} (${verdict.reason})`);
@@ -538,8 +540,43 @@ jobs:
                 if (verdict.threadsOnly) waitThreads = true;
                 continue;
               }
+              const isBehind = (pr.mergeStateStatus || "").toUpperCase() === "BEHIND";
+              if (isBehind && verdict.lane === "release-please") {
+                console.log(`PR #${pr.number} is BEHIND; waiting for Release Please to refresh branch.`);
+                continue;
+              }
+              if (isBehind && updatedBehindInPass) {
+                console.log(`PR #${pr.number} is BEHIND; deferring branch update until earlier updated PR lands.`);
+                continue;
+              }
               const { token: mergeToken, revoke } = await mintRepoAppToken();
               try {
+                const tryUpdateBehindBranch = async (why) => {
+                  if (verdict.lane === "release-please") {
+                    console.log(`PR #${pr.number} is BEHIND (${why}); waiting for Release Please to refresh branch.`);
+                    return true;
+                  }
+                  if (updatedBehindInPass) {
+                    console.log(`PR #${pr.number} is BEHIND (${why}); deferring branch update until earlier updated PR lands.`);
+                    return true;
+                  }
+                  const updRes = await ghRest(`/repos/${repo}/pulls/${pr.number}/update-branch`, {
+                    token: mergeToken,
+                    method: "PUT",
+                    body: { expected_head_sha: pr.headRefOid },
+                  });
+                  if (updRes.ok) {
+                    updatedBehindInPass = true;
+                    console.log(`Updated BEHIND branch for PR #${pr.number} (${verdict.lane}, ${why}); waiting for fresh CI.`);
+                    return true;
+                  }
+                  console.error(`Update-branch for PR #${pr.number} returned HTTP ${updRes.status}: ${updRes.text}`);
+                  return false;
+                };
+                if (isBehind) {
+                  await tryUpdateBehindBranch("mergeStateStatus=BEHIND");
+                  continue;
+                }
                 let mergeRes = await ghRest(`/repos/${repo}/pulls/${pr.number}/merge`, {
                   token: mergeToken,
                   method: "PUT",
@@ -555,6 +592,14 @@ jobs:
                   const freshLabels = new Set((freshPr.data?.labels || []).map((l) => (l?.name || "").toLowerCase()));
                   if ([...HOLD_LABELS].some((h) => freshLabels.has(h)) || freshPr.data?.draft) {
                     console.log(`PR #${pr.number} acquired hold/draft before 405 retry; skipping.`);
+                    continue;
+                  }
+                  const freshState = (freshPr.data?.mergeable_state || "").toLowerCase();
+                  const freshBehind =
+                    freshState === "behind" ||
+                    (mergedSiblingInPass && /required status checks are expected|not up to date/i.test(mergeRes.text || ""));
+                  if (freshBehind && freshPr.data?.head?.sha === pr.headRefOid) {
+                    await tryUpdateBehindBranch("HTTP 405 behind/strict-checks");
                     continue;
                   }
                   mergeRes = await ghRest(`/repos/${repo}/pulls/${pr.number}/merge`, {
