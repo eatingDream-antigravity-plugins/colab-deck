@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.1](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.6.0...v0.6.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **exec:** release code run lease before marking worker suspended ([#74](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/74)) ([5357223](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/5357223117ed40efbab6769c8bb424a78176cd6c))
+* **mcp:** respect idle poll interval in keep_fresh_tick when panel is unvisited ([#76](https://github.com/eatingDream-antigravity-plugins/colab-deck/issues/76)) ([038289e](https://github.com/eatingDream-antigravity-plugins/colab-deck/commit/038289e848e2075fcab546dc78a4ba438f9b460f))
+
 ## [0.6.0](https://github.com/eatingDream-antigravity-plugins/colab-deck/compare/v0.5.0...v0.6.0) (2026-12-06)
 
 
