@@ -289,6 +289,7 @@ impl ColabCoordinator {
                     format!(
                         "Recovery worker could not start ({err}); will retry on next refresh or cancel_exec."
                     ),
+                    None,
                 );
             }
         }
@@ -384,6 +385,7 @@ impl ColabCoordinator {
                 format!(
                     "Recovery worker could not start ({err}); will retry on next refresh or cancel_exec."
                 ),
+                None,
             );
             return false;
         }
@@ -740,6 +742,7 @@ impl ColabCoordinator {
                         &exec_id,
                         "Coordinator shutting down; launch status unconfirmed and tracked in ledger."
                             .into(),
+                        lease,
                     );
                     return;
                 }
@@ -792,6 +795,7 @@ impl ColabCoordinator {
                                 "Launch status unconfirmed ({}; probe: {}); run remains active — refresh to reconcile or call cancel_exec to stop any remote process.",
                                 err.message, probe_err.message
                             ),
+                            lease,
                         );
                         return;
                     }
@@ -881,6 +885,7 @@ impl ColabCoordinator {
                             "Could not reattach to runtime ({}); run remains active — refresh to reconnect or call cancel_exec again.",
                             err.message
                         ),
+                        lease,
                     );
                 }
                 return;
@@ -940,6 +945,7 @@ impl ColabCoordinator {
                 self.suspend_code_run(
                     exec_id,
                     "Coordinator shutting down; remote run remains tracked in ledger.".into(),
+                    lease,
                 );
                 return;
             }
@@ -991,6 +997,7 @@ impl ColabCoordinator {
                                 exec_id,
                                 "Coordinator shutting down; remote run remains tracked in ledger."
                                     .into(),
+                                lease,
                             );
                             return;
                         }
@@ -1007,7 +1014,7 @@ impl ColabCoordinator {
                             // Fall through to poll_code_run so a process that already exited
                             // while cancel timed out is finalized immediately.
                         } else {
-                            self.suspend_code_run(exec_id, msg);
+                            self.suspend_code_run(exec_id, msg, lease);
                             return;
                         }
                     }
@@ -1040,6 +1047,7 @@ impl ColabCoordinator {
                                 exec_id,
                                 "Coordinator shutting down; remote run remains tracked in ledger."
                                     .into(),
+                                lease,
                             );
                             return;
                         }
@@ -1060,7 +1068,7 @@ impl ColabCoordinator {
                             return;
                         }
                         if let Some(msg) = stop_exhausted_msg {
-                            self.suspend_code_run(exec_id, msg);
+                            self.suspend_code_run(exec_id, msg, lease);
                             return;
                         }
                         failed_asks += 1;
@@ -1079,6 +1087,7 @@ impl ColabCoordinator {
                                 "Status poll lost contact ({}); run remains active — refresh to reconnect or call cancel_exec to stop the remote process.",
                                 err.message
                             ),
+                            lease,
                         );
                         return;
                     }
@@ -1114,7 +1123,7 @@ impl ColabCoordinator {
 
             if poll.running {
                 if let Some(msg) = stop_exhausted_msg {
-                    self.suspend_code_run(exec_id, msg);
+                    self.suspend_code_run(exec_id, msg, lease);
                     return;
                 }
                 let more = poll.offset < poll.size && reads_at_once < READS_AT_ONCE;
@@ -1129,6 +1138,7 @@ impl ColabCoordinator {
                     self.suspend_code_run(
                         exec_id,
                         "Coordinator shutting down; remote run remains tracked in ledger.".into(),
+                        lease,
                     );
                     return;
                 }
@@ -1274,6 +1284,7 @@ impl ColabCoordinator {
                                 format!(
                                     "Cancel worker could not start ({err}); retry cancel_exec or refresh."
                                 ),
+                                None,
                             );
                         }
                     }
@@ -1391,7 +1402,11 @@ impl ColabCoordinator {
         });
     }
 
-    fn suspend_code_run(&self, exec_id: &str, hint: String) {
+    fn suspend_code_run(&self, exec_id: &str, hint: String, lease: Option<CodeRunLease>) {
+        // Release the cross-process lease before marking `worker_active = false`,
+        // so any concurrent recovery or cancel caller that observes `!worker_active`
+        // can immediately claim the lease without racing the exiting worker thread.
+        drop(lease);
         self.update_code_run(exec_id, |r| {
             r.worker_active = false;
             if r.info.state == "running" {
@@ -2296,6 +2311,14 @@ mod tests {
                         .is_some_and(|r| !r.worker_active)
                 },
                 "run did not suspend",
+            );
+            assert!(
+                coord
+                    .ledger_store
+                    .try_claim_code_run(&run.exec_id)
+                    .unwrap()
+                    .is_some(),
+                "suspended worker must release lease before clearing worker_active"
             );
 
             backend.push_reply(json_ok(json!({
