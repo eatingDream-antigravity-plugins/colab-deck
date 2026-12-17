@@ -29,9 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
-#[cfg(not(test))]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct ColabCoordinator {
     pub(super) data_dir: PathBuf,
@@ -246,6 +244,7 @@ impl ColabCoordinator {
                 plugins,
                 plugin_errors,
                 plugins_fingerprint,
+                last_panel_touch: None,
             }),
             config_write: Mutex::new(()),
             ledger_write: Mutex::new(()),
@@ -651,7 +650,11 @@ impl ColabCoordinator {
         if self.reload_plugins_if_changed() {
             changed = true;
         }
-        let real_guard_enabled = self.state.lock().unwrap().real_guard_enabled;
+        let real_guard_enabled = {
+            let mut state = self.state.lock().unwrap();
+            state.last_panel_touch = Some(Instant::now());
+            state.real_guard_enabled
+        };
         if real_guard_enabled && self.reload_real_ledger() {
             changed = true;
         }
@@ -662,15 +665,23 @@ impl ColabCoordinator {
         self.cached_snapshot()
     }
 
-    #[cfg(not(test))]
     pub fn keep_fresh_tick(self: &Arc<Self>, max_age: Duration) {
+        const PANEL_ACTIVE_WINDOW: Duration = Duration::from_secs(120);
         let state = self.state.lock().unwrap();
         let key = state.active_key();
+        let panel_active = state
+            .last_panel_touch
+            .is_some_and(|at| at.elapsed() < PANEL_ACTIVE_WINDOW);
+        let effective_max_age = if panel_active || state.is_account_active(&key) {
+            max_age
+        } else {
+            state.refresh_interval(&key)
+        };
         let stale = state
             .samples
             .get(&key)
             .and_then(|sample| sample.attempted)
-            .is_none_or(|at| at.elapsed() >= max_age);
+            .is_none_or(|at| at.elapsed() >= effective_max_age);
         if stale {
             self.schedule_locked(state, key, true);
         }
@@ -1659,6 +1670,71 @@ mod tests {
             .expect("target-account tunnel missing");
         assert_eq!(tunnel["spec"]["account_id"], ADC_ACCOUNT_ID);
         assert_eq!(tunnel["state"]["state"], "up");
+        coord.shutdown();
+    }
+
+    #[test]
+    fn keep_fresh_tick_respects_idle_poll_interval_when_panel_unvisited() {
+        let dir = PrivateDir::new(&std::env::temp_dir(), "keep-fresh-idle").unwrap();
+        let coord = ColabCoordinator::with_host_options(
+            dir.path().to_owned(),
+            Some(true),
+            Host::denied(),
+            None,
+            false,
+        );
+        coord.refresh(true).unwrap();
+
+        // Simulate idle state: no active sessions, panel untouched, sample attempted 60s ago (< 300s poll_idle_secs).
+        let key = {
+            let mut state = coord.state.lock().unwrap();
+            let key = state.active_key();
+            state.last_panel_touch = None;
+            state.mock_ledger.make_mut().sessions.clear();
+            let sample = state.samples.get_mut(&key).unwrap().make_mut();
+            sample.live.clear();
+            sample.attempted = Instant::now().checked_sub(Duration::from_secs(60));
+            key
+        };
+        let before = coord
+            .state
+            .lock()
+            .unwrap()
+            .samples
+            .get(&key)
+            .unwrap()
+            .attempted;
+        coord.keep_fresh_tick(Duration::from_secs(45));
+        assert!(
+            coord.state.lock().unwrap().flights.is_empty(),
+            "idle unvisited account should not force-refresh at 45s before poll_idle_secs"
+        );
+        assert_eq!(
+            coord
+                .state
+                .lock()
+                .unwrap()
+                .samples
+                .get(&key)
+                .unwrap()
+                .attempted,
+            before
+        );
+
+        // Once panel is touched, keep_fresh_tick(45s) schedules refresh immediately for a 60s-old sample.
+        coord.state.lock().unwrap().last_panel_touch = Some(Instant::now());
+        coord.keep_fresh_tick(Duration::from_secs(45));
+        let flight = {
+            let state = coord.state.lock().unwrap();
+            state.flights.values().next().cloned()
+        };
+        assert!(
+            flight.is_some(),
+            "recently touched panel should force-refresh stale 60s sample under 45s SWR window"
+        );
+        if let Some(f) = flight {
+            let _ = f.wait();
+        }
         coord.shutdown();
     }
 }
