@@ -56,18 +56,18 @@ jobs:
         run: bash scripts/check_sanitized.sh
 
   build:
-    name: Build and package ${{ matrix.target }}
+    name: Build and package ${{ matrix.label }}
     needs: ensure-release
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-          - os: macos-15
-            target: x86_64-apple-darwin
+          - os: macos-15-intel
+            label: macos
+            targets: aarch64-apple-darwin x86_64-apple-darwin
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            label: linux
+            targets: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -82,11 +82,16 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
-      - name: Install Rust target
-        run: rustup target add "${{ matrix.target }}"
+      - name: Install Rust targets
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          for target in ${TARGETS}; do
+            rustup target add "$target"
+          done
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.label }}
       - name: Build and test panel HTML
         run: |
           (cd panel && npm ci --ignore-scripts --no-audit --no-fund)
@@ -96,9 +101,9 @@ jobs:
           git diff --exit-code -- panel/dist/panel.html
       - name: Run Rust tests
         run: cargo test --locked
-      - name: Build, verify, and package tarball
+      - name: Build, verify, and package tarballs
         env:
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
         run: |
           CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
           set -- "--remap-path-prefix=${HOME}=/build" \
@@ -121,31 +126,36 @@ jobs:
           CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037' "$@")"
           CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS%?}"
           export RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-          cargo build --release --locked --target "${TARGET}"
-          bin="target/${TARGET}/release/colab-mcp"
-          ARCHIVE="colab-mcp-${TAG}-${TARGET}.tar.gz"
-          STAGE="$(mktemp -d)"
-          trap 'rm -rf "$STAGE"' EXIT
-          mkdir -p "$STAGE/bin" "$STAGE/panel/dist" "$STAGE/rules" "$STAGE/skills/colab-panel" "$STAGE/assets" "$STAGE/docs"
-          install -m 0755 "$bin" "$STAGE/bin/colab-mcp"
-          cp panel/dist/panel.html "$STAGE/panel/dist/panel.html"
-          cp plugin/plugin.json "$STAGE/plugin.json"
-          cp plugin/mcp_config.json "$STAGE/mcp_config.json"
-          cp plugin/rules/AGENTS.md "$STAGE/rules/AGENTS.md"
-          cp skills/colab-panel/SKILL.md "$STAGE/skills/colab-panel/SKILL.md"
-          cp assets/logo.svg "$STAGE/assets/logo.svg"
-          cp LICENSE "$STAGE/LICENSE"
-          cp THIRD_PARTY_NOTICES.md "$STAGE/THIRD_PARTY_NOTICES.md"
-          cp README.md "$STAGE/README.md"
-          cp README.zh-CN.md "$STAGE/README.zh-CN.md"
-          cp docs/ai-guide.md "$STAGE/docs/ai-guide.md"
-          cp llms.txt "$STAGE/llms.txt"
-          bash scripts/check_sanitized.sh --stage "$STAGE"
-          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE" .
+          STAGE=""
+          trap '[ -n "$STAGE" ] && rm -rf "$STAGE"' EXIT
+          for TARGET in ${TARGETS}; do
+            cargo build --release --locked --target "${TARGET}"
+            bin="target/${TARGET}/release/colab-mcp"
+            ARCHIVE="colab-mcp-${TAG}-${TARGET}.tar.gz"
+            STAGE="$(mktemp -d)"
+            mkdir -p "$STAGE/bin" "$STAGE/panel/dist" "$STAGE/rules" "$STAGE/skills/colab-panel" "$STAGE/assets" "$STAGE/docs"
+            install -m 0755 "$bin" "$STAGE/bin/colab-mcp"
+            cp panel/dist/panel.html "$STAGE/panel/dist/panel.html"
+            cp plugin/plugin.json "$STAGE/plugin.json"
+            cp plugin/mcp_config.json "$STAGE/mcp_config.json"
+            cp plugin/rules/AGENTS.md "$STAGE/rules/AGENTS.md"
+            cp skills/colab-panel/SKILL.md "$STAGE/skills/colab-panel/SKILL.md"
+            cp assets/logo.svg "$STAGE/assets/logo.svg"
+            cp LICENSE "$STAGE/LICENSE"
+            cp THIRD_PARTY_NOTICES.md "$STAGE/THIRD_PARTY_NOTICES.md"
+            cp README.md "$STAGE/README.md"
+            cp README.zh-CN.md "$STAGE/README.zh-CN.md"
+            cp docs/ai-guide.md "$STAGE/docs/ai-guide.md"
+            cp llms.txt "$STAGE/llms.txt"
+            bash scripts/check_sanitized.sh --stage "$STAGE"
+            COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE" .
+            rm -rf "$STAGE"
+            STAGE=""
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: colab-mcp-${{ matrix.target }}
-          path: colab-mcp-${{ env.TAG }}-${{ matrix.target }}.tar.gz
+          name: colab-mcp-${{ matrix.label }}
+          path: colab-mcp-${{ env.TAG }}-*.tar.gz
           if-no-files-found: error
 
   publish:
