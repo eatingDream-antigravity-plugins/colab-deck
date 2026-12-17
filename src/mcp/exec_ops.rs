@@ -1652,6 +1652,16 @@ mod tests {
         })
     }
 
+    fn test_coord(dir: &PrivateDir) -> Arc<ColabCoordinator> {
+        ColabCoordinator::with_host_options(
+            dir.path().to_owned(),
+            Some(false),
+            Host::denied(),
+            None,
+            false,
+        )
+    }
+
     fn real_ctx(
         coord: &Arc<ColabCoordinator>,
         backend: Arc<dyn ColabBackend>,
@@ -1702,7 +1712,7 @@ mod tests {
     #[test]
     fn unconfirmed_launch_attaches_without_relaunch_when_vm_has_meta() {
         let dir = PrivateDir::new(&std::env::temp_dir(), "exec-attach").unwrap();
-        let coord = ColabCoordinator::with_host(dir.path().to_owned(), Some(false), Host::denied());
+        let coord = test_coord(&dir);
         let backend = ScriptedBackend::new(
             vec![live_session("c-g4-1", "m-s-ep1")],
             vec![
@@ -1757,7 +1767,7 @@ mod tests {
     #[test]
     fn unconfirmed_launch_finalizes_failed_only_when_probe_confirms_missing() {
         let dir = PrivateDir::new(&std::env::temp_dir(), "exec-missing").unwrap();
-        let coord = ColabCoordinator::with_host(dir.path().to_owned(), Some(false), Host::denied());
+        let coord = test_coord(&dir);
         let backend = ScriptedBackend::new(
             vec![live_session("c-g4-1", "m-s-ep1")],
             vec![
@@ -1798,7 +1808,7 @@ mod tests {
     #[test]
     fn transient_launch_and_poll_loss_keeps_run_recoverable_counted_and_cancellable() {
         let dir = PrivateDir::new(&std::env::temp_dir(), "exec-transient").unwrap();
-        let coord = ColabCoordinator::with_host(dir.path().to_owned(), Some(false), Host::denied());
+        let coord = test_coord(&dir);
         // 1 launch failure + 1 probe failure => suspended running
         let backend = ScriptedBackend::new(
             vec![live_session("c-g4-1", "m-s-ep1")],
@@ -1873,7 +1883,7 @@ mod tests {
     #[test]
     fn poll_hitting_failed_asks_suspends_instead_of_dropping_ledger_or_limit() {
         let dir = PrivateDir::new(&std::env::temp_dir(), "exec-poll-suspend").unwrap();
-        let coord = ColabCoordinator::with_host(dir.path().to_owned(), Some(false), Host::denied());
+        let coord = test_coord(&dir);
         let mut replies = vec![json_ok(json!({
             "dir": "/root/.colab-mcp/code/e1",
             "pid": 100,
@@ -1926,7 +1936,7 @@ mod tests {
     #[test]
     fn negative_refresh_sample_before_run_existed_does_not_delete_newly_restored_run() {
         let dir = PrivateDir::new(&std::env::temp_dir(), "exec-neg-sample").unwrap();
-        let coord = ColabCoordinator::with_host(dir.path().to_owned(), Some(false), Host::denied());
+        let coord = test_coord(&dir);
         let backend = ScriptedBackend::new(vec![], vec![]);
         let ctx = real_ctx(&coord, backend.clone(), "c-g4-1", "m-s-new");
 
@@ -1977,7 +1987,7 @@ mod tests {
     #[test]
     fn recovery_skips_code_run_while_lease_is_held() {
         let dir = PrivateDir::new(&std::env::temp_dir(), "exec-lease-skip").unwrap();
-        let coord = ColabCoordinator::with_host(dir.path().to_owned(), Some(false), Host::denied());
+        let coord = test_coord(&dir);
         let backend = ScriptedBackend::new(vec![live_session("c-g4-1", "m-s-ep1")], vec![]);
         let ctx = real_ctx(&coord, backend.clone(), "c-g4-1", "m-s-ep1");
 
@@ -2057,7 +2067,7 @@ mod tests {
     #[test]
     fn start_code_exec_hides_uncommitted_run_until_ledger_succeeds_and_releases_reservation() {
         let dir = PrivateDir::new(&std::env::temp_dir(), "exec-reserve").unwrap();
-        let coord = ColabCoordinator::with_host(dir.path().to_owned(), Some(false), Host::denied());
+        let coord = test_coord(&dir);
         let backend = ScriptedBackend::new(
             vec![live_session("c-g4-1", "m-s-ep1")],
             vec![
@@ -2133,8 +2143,7 @@ mod tests {
         // Case A: cancel times out transiently, but process already exited -> poll finalizes immediately.
         {
             let dir = PrivateDir::new(&std::env::temp_dir(), "exec-cancel-fallthrough").unwrap();
-            let coord =
-                ColabCoordinator::with_host(dir.path().to_owned(), Some(false), Host::denied());
+            let coord = test_coord(&dir);
             let backend = ScriptedBackend::new(
                 vec![live_session("c-g4-1", "m-s-ep1")],
                 vec![
@@ -2202,8 +2211,7 @@ mod tests {
         // Case B: cancel keeps timing out while poll still shows running -> enforces FAILED_ASKS budget.
         {
             let dir = PrivateDir::new(&std::env::temp_dir(), "exec-cancel-budget").unwrap();
-            let coord =
-                ColabCoordinator::with_host(dir.path().to_owned(), Some(false), Host::denied());
+            let coord = test_coord(&dir);
             let backend = ScriptedBackend::new(
                 vec![live_session("c-g4-1", "m-s-ep1")],
                 vec![
@@ -2286,8 +2294,7 @@ mod tests {
         // Case A: worker suspends, wait_for_code_exec recovers via follow_code_worker (no relaunch).
         {
             let dir = PrivateDir::new(&std::env::temp_dir(), "exec-wait-recover").unwrap();
-            let coord =
-                ColabCoordinator::with_host(dir.path().to_owned(), Some(false), Host::denied());
+            let coord = test_coord(&dir);
             let backend = ScriptedBackend::new(
                 vec![live_session("c-g4-1", "m-s-ep1")],
                 vec![
@@ -2348,8 +2355,7 @@ mod tests {
         // Case B: persistent poll failure exhausts bounded wait recovery instead of hanging.
         {
             let dir = PrivateDir::new(&std::env::temp_dir(), "exec-wait-bound").unwrap();
-            let coord =
-                ColabCoordinator::with_host(dir.path().to_owned(), Some(false), Host::denied());
+            let coord = test_coord(&dir);
             let backend = ScriptedBackend::new(vec![live_session("c-g4-1", "m-s-ep1")], vec![]);
             let ctx = real_ctx(&coord, backend.clone(), "c-g4-1", "m-s-ep1");
             let run = coord
@@ -2383,7 +2389,7 @@ mod tests {
     #[test]
     fn cancel_code_exec_propagates_ledger_failure_and_remains_retryable() {
         let dir = PrivateDir::new(&std::env::temp_dir(), "exec-cancel-ledger-err").unwrap();
-        let coord = ColabCoordinator::with_host(dir.path().to_owned(), Some(false), Host::denied());
+        let coord = test_coord(&dir);
         let backend = ScriptedBackend::new(
             vec![live_session("c-g4-1", "m-s-ep1")],
             vec![
