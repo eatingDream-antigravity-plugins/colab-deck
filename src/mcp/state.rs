@@ -275,6 +275,7 @@ pub(super) struct CoordinatorState {
     pub(super) plugins: Versioned<Vec<InstalledPlugin>>,
     pub(super) plugin_errors: Versioned<Vec<PluginLoadError>>,
     pub(super) plugins_fingerprint: Option<Vec<(String, i128, u64)>>,
+    pub(super) last_panel_touch: Option<Instant>,
 }
 
 impl CoordinatorState {
@@ -330,10 +331,14 @@ impl CoordinatorState {
         }
     }
 
-    pub(super) fn refresh_interval(&self, key: &AccountKey) -> Duration {
-        let active = self.samples.get(key).is_some_and(|s| !s.live.is_empty())
+    pub(super) fn is_account_active(&self, key: &AccountKey) -> bool {
+        self.samples.get(key).is_some_and(|s| !s.live.is_empty())
             || !self.ledger(key.mode).active_for_account(&key.id).is_empty()
-            || self.reservations.get(key).is_some_and(|r| !r.is_empty());
+            || self.reservations.get(key).is_some_and(|r| !r.is_empty())
+    }
+
+    pub(super) fn refresh_interval(&self, key: &AccountKey) -> Duration {
+        let active = self.is_account_active(key);
         self.settings_for(key.mode)
             .defaults
             .usage_poll_interval(active)
