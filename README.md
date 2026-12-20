@@ -13,7 +13,7 @@ Colab Deck starts, watches, and stops Colab sessions, forwards ports, and deploy
 [![CI](https://github.com/eatingDream-antigravity-plugins/colab-deck/actions/workflows/ci.yml/badge.svg)](https://github.com/eatingDream-antigravity-plugins/colab-deck/actions/workflows/ci.yml)
 [![Release](assets/release-badge.svg)](https://github.com/eatingDream-antigravity-plugins/colab-deck/releases)
 ![Built with Rust](https://img.shields.io/badge/built%20with-Rust-12151E?logo=rust&logoColor=white)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2952CC)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-2952CC)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-181C28)
 
 <picture>
@@ -88,4 +88,4 @@ Part of the [Antigravity Plugins](https://github.com/eatingDream-antigravity-plu
 
 Inspired by and incorporating MIT-licensed designs and components from [scarletkc/colab-playground](https://github.com/scarletkc/colab-playground) (`Copyright (c) 2026 ScarletKc`). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full attribution and license text.
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MITNC-1.0 License](LICENSE).

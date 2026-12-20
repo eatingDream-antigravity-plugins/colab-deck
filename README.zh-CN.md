@@ -13,7 +13,7 @@
 [![CI](https://github.com/eatingDream-antigravity-plugins/colab-deck/actions/workflows/ci.yml/badge.svg)](https://github.com/eatingDream-antigravity-plugins/colab-deck/actions/workflows/ci.yml)
 [![Release](assets/release-badge.svg)](https://github.com/eatingDream-antigravity-plugins/colab-deck/releases)
 ![Built with Rust](https://img.shields.io/badge/built%20with-Rust-12151E?logo=rust&logoColor=white)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2952CC)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-2952CC)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-181C28)
 
 <picture>
@@ -88,4 +88,4 @@ npx skills add eatingDream-antigravity-plugins/colab-deck
 
 本项目参考并借鉴了 [scarletkc/colab-playground](https://github.com/scarletkc/colab-playground)（`Copyright (c) 2026 ScarletKc`，MIT 协议）的设计与组件。完整署名与许可证原文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-基于 [MIT License](LICENSE) 开源。
+基于 [MITNC-1.0 License](LICENSE) 发布。
