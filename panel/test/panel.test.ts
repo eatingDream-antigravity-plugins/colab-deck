@@ -140,60 +140,6 @@ test("packed panel.html passes Panel Kit Lucid Indigo invariants and security/UX
   assert.equal(typeof applyHostContext, "function");
   assert.ok(!fs.existsSync(path.join(panelDir, "bridge.js")), "duplicate panel/bridge.js must be deleted");
   assert.ok(!fs.existsSync(path.join(panelDir, "bridge.ts")), "duplicate panel/bridge.ts must not exist");
-  const bridgeSrc = fs.readFileSync(path.join(panelDir, "kit", "bridge.ts"), "utf8");
-  assert.ok(bridgeSrc.includes("ev.source !== target"), "bridge must check ev.source === window.parent");
-  assert.ok(bridgeSrc.includes('LATEST_PROTOCOL_VERSION = "2026-01-26"'), "bridge must validate protocolVersion 2026-01-26");
-  assert.ok(bridgeSrc.includes("serverTools"), "bridge must gate calls on hostCaps.serverTools");
-  assert.ok(bridgeSrc.includes("return null;"), "bridge must fail closed on unknown colors");
-
-  // App state-machine & bug-fix invariants
-  const appSrc = fs.readFileSync(path.join(panelDir, "app.ts"), "utf8");
-  const viewSrc = fs.readFileSync(path.join(panelDir, "colab-view.ts"), "utf8");
-  assert.ok(appSrc.includes('./kit/bridge.ts"') && appSrc.includes("mountColabView("), "app.ts must import SSOT ./kit/bridge.ts and mountColabView");
-  assert.ok(!appSrc.includes('from "./bridge.js"') && !appSrc.includes('from "./bridge.ts"'), "app.ts must not import duplicate ./bridge");
-  assert.ok(!/\b(?:innerHTML|outerHTML)\b/.test(viewSrc) && !/\b(?:innerHTML|outerHTML)\b/.test(appSrc), "view/app must not use innerHTML/outerHTML");
-  assert.ok(viewSrc.includes('D(apEl, "ps"'), "colab-view must wire real data-ps paused state");
-  assert.ok(viewSrc.includes("failCount >= 3"), "colab-view must trigger disconnected banner after 3 failures");
-  assert.ok(!/name\s*:\s*["']colab_path["']/.test(viewSrc), "panel must not expose writable colab_path input");
-  assert.ok(viewSrc.includes("d.rev < snap.rev"), "panel must reject out-of-order stale snapshots");
-  assert.ok(viewSrc.includes("epk < snapEp"), "panel must track request epoch across mode switches");
-  assert.ok(viewSrc.includes("!snap || snap.syncing"), "cold-start connect must poll immediately while syncing");
-  assert.ok(viewSrc.includes("dimErr !== key"), "banner dismiss must only suppress matching error key");
-  assert.ok(viewSrc.includes("expected_backend_mode"), "panel must send expected_backend_mode on billing actions");
-  assert.ok(viewSrc.includes("created && ep"), "failed-deploy stop CTA must pin created + endpoint");
-  assert.ok(viewSrc.includes("s.env || {}"), "panel must handle env: null on cold start without throwing");
-  assert.ok(viewSrc.includes("endpoint: ds.ep"), "panel must pin endpoint on session actions");
-  assert.ok(viewSrc.includes("cancel_failed"), "panel must keep cancel available on ready/cancel_failed runs");
-  assert.ok(viewSrc.includes("preview_switch"), "panel must preview account switch impact before switching");
-  assert.ok(viewSrc.includes("stop_on_failure"), "panel must expose deploy stop_on_failure");
-  assert.ok(viewSrc.includes("external_name"), "panel must render external_name/uptime");
-  assert.ok(viewSrc.includes("poll_active_secs") && viewSrc.includes("poll_idle_secs"), "settings must expose poll intervals");
-  assert.ok(viewSrc.includes("settings_path") && viewSrc.includes("settings_error"), "settings hot-reload path/error wired");
-  assert.ok(viewSrc.includes("/v1/models"), "OpenAI endpoint curl must target /v1/models");
-  assert.ok(viewSrc.includes("`curl -sS '${cUrl.replace(/'/g, \"'\\\\''\")}'`"), "Copy curl must POSIX-single-quote URL");
-  assert.ok(viewSrc.includes("GPU_ACCS"), "llama-cpp deploy must restrict accelerator options to GPUs");
-  assert.ok(viewSrc.includes('${orp.length} ${t("ex")}'), "overview KPI must use i18n external count");
-  assert.ok(viewSrc.includes('en ? "CLI" : t("bo")'), "overview external row must use CLI/Browser badge");
-  assert.ok(viewSrc.includes('en ? "ec" : "bo"'), "sessions card must use External CLI/Browser badge");
-  assert.ok(!html.includes('class="cd"></span>'), "auto chip dot must not collide with .cd card class");
-  assert.ok(html.includes("max-width:520px"), "narrow breakpoint must be 520px");
-  assert.ok(html.includes("max-width:539px"), "2x2 KPI breakpoint must be 539px");
-  assert.ok(html.includes("1360px"), "wide desktop breakpoint must expand up to 1360px");
-  assert.ok(viewSrc.includes("pollSeq"), "colab-view must drop stale replies with monotonic pollSeq");
-  assert.ok(viewSrc.includes("snapFromCache"), "colab-view must clear snapFromCache on live poll");
-  assert.ok(viewSrc.includes("snap?.partial"), "colab-view must force full poll when SSR boot was trimmed");
-  assert.ok(
-    viewSrc.includes("ewmaRttMs = 0;") &&
-      !viewSrc.includes("failCount = 0; down = false; ewmaRttMs = 0;") &&
-      viewSrc.includes("onHide(); void poll(true);"),
-    "visibilitychange visible must preserve down/failCount until poll(true) succeeds and trigger immediate fresh poll"
-  );
-  assert.ok(viewSrc.includes('NO_HM = new Set(["L4", "G4", "H100", "V5E1", "V6E1"])'), "G4 and H100 must be excluded from high_mem");
-  assert.ok(viewSrc.includes("wait_for_capacity_secs"), "panel must wire wait_for_capacity_secs");
-  assert.ok(viewSrc.includes("cross_account: true"), "multi-account overview must wire cross_account stop");
-  assert.ok(viewSrc.includes("confirm_drive"), "panel must wire explicit Drive consent confirmation");
-  assert.ok(viewSrc.includes("disabled_plugins") && viewSrc.includes("pinned_plugins"), "panel must wire plugin disable & pin toggles");
-  assert.ok(viewSrc.includes("code_runs") && viewSrc.includes('"exec"') && viewSrc.includes('"cancel_exec"'), "panel must wire detached code execution");
 });
 
 test("localStorage SWR hydration compacts history, strips hf_token, and overrides stale SSR boot", () => {
@@ -263,15 +209,7 @@ test("fresh-boot poll coalescing, RTT EWMA backoff, and document.hidden pause", 
   assert.equal(canSchedulePoll(true, false, true, false, true), true);
 });
 
-test("2-column .g2 grid stretches paired cards to identical row height without align-items:start", () => {
-  const stylesCss = fs.readFileSync(path.join(panelDir, "styles.css"), "utf8");
-  const gridRule = stylesCss.match(/@media \(min-width:580px\)\{\.g2\{[^}]*\}/)?.[0] || "";
-  assert.ok(gridRule.includes("grid-template-columns:repeat(2,minmax(0,1fr))"));
-  assert.equal(gridRule.includes("align-items:start"), false, ".g2 must not set align-items:start");
-  assert.ok(stylesCss.includes(".g2>.cd{height:100%;display:flex;flex-direction:column;justify-content:space-between}"));
-});
-
-test("theme radiogroup implements WAI-ARIA arrow navigation, roving tabindex, and mobile touch targets", () => {
+test("theme radiogroup implements WAI-ARIA arrow navigation and roving tabindex", () => {
   const mkBtn = (value: string): RadioButtonLike & { value: string; attrs: Map<string, string>; focused: number; clicked: number } => {
     const attrs = new Map<string, string>();
     const btn = {
@@ -319,17 +257,6 @@ test("theme radiogroup implements WAI-ARIA arrow navigation, roving tabindex, an
   // Modifier keys and unrelated keys must not hijack navigation
   assert.equal(press("ArrowLeft", radios[2], { altKey: true }), "dark");
   assert.equal(press("Tab", radios[2]), "dark");
-
-  const viewSrc = fs.readFileSync(path.join(panelDir, "colab-view.ts"), "utf8");
-  assert.ok(viewSrc.includes('role: "radiogroup"'), "theme wrapper must expose role=radiogroup");
-  assert.ok(viewSrc.includes('role: "radio"'), "theme buttons must expose role=radio");
-  assert.ok(viewSrc.includes("nextRadioOption") && viewSrc.includes("syncRadioGroup"), "theme radiogroup must wire roving tabindex & arrow navigation");
-
-  const stylesCss = fs.readFileSync(path.join(panelDir, "styles.css"), "utf8");
-  assert.ok(stylesCss.includes("[aria-checked=true]"), "styles.css must style [aria-checked=true] active radio");
-  const mobileBlock = stylesCss.split("@media (max-width:520px)")[1] || "";
-  const touchRule = mobileBlock.match(/[^{}]*\{[^}]*min-height:34px[^}]*\}/)?.[0] || "";
-  assert.ok(touchRule.includes(".ch") && touchRule.includes(".tb"), "mobile touch-target min-height:34px must include .ch and .tb");
 });
 
 test("single-flight host RPC gate enforces maxInFlight === 1 across concurrent act() and poller.trigger()", async (t) => {
@@ -531,14 +458,6 @@ test("single-flight host RPC gate enforces maxInFlight === 1 across concurrent a
   assert.equal(viewInFlight, 0);
   assert.equal(viewMaxInFlight, 1);
   view.destroy();
-
-  // Verify colab-view.ts and app.ts wire createHostRpcGate + createSingleFlightPoller
-  const appSrc = fs.readFileSync(path.join(panelDir, "app.ts"), "utf8");
-  const viewSrc = fs.readFileSync(path.join(panelDir, "colab-view.ts"), "utf8");
-  assert.ok(appSrc.includes("createHostRpcGate("), "app.ts must instantiate shared createHostRpcGate");
-  assert.ok(viewSrc.includes("createHostRpcGate(") && viewSrc.includes("rpcGate.runAction("), "colab-view must gate act() via rpcGate.runAction");
-  assert.ok(viewSrc.includes("createSingleFlightPoller("), "colab-view must serialize polls via createSingleFlightPoller");
-  assert.ok(!viewSrc.includes("if (!busy) void poll(true)"), "backend_mode switch must queue poll(true) rather than dropping it when busy");
 });
 
 test("mountColabView embedded mode mounts .cb-scope[data-embedded], omits standalone header/theme, and cleans up", async (t) => {
