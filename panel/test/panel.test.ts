@@ -140,6 +140,31 @@ test("packed panel.html passes Panel Kit Lucid Indigo invariants and security/UX
   assert.equal(typeof applyHostContext, "function");
   assert.ok(!fs.existsSync(path.join(panelDir, "bridge.js")), "duplicate panel/bridge.js must be deleted");
   assert.ok(!fs.existsSync(path.join(panelDir, "bridge.ts")), "duplicate panel/bridge.ts must not exist");
+  const bridgeSrc = fs.readFileSync(path.join(panelDir, "kit", "bridge.ts"), "utf8");
+  assert.ok(bridgeSrc.includes("ev.source !== target"), "bridge must check ev.source === window.parent");
+  assert.ok(bridgeSrc.includes("serverTools"), "bridge must gate calls on hostCaps.serverTools");
+  assert.ok(bridgeSrc.includes("return null;"), "bridge must fail closed on unknown colors");
+
+  // Uncovered security & state-machine guards on panel/colab-view.ts
+  const viewSrc = fs.readFileSync(path.join(panelDir, "colab-view.ts"), "utf8");
+  assert.ok(!/name\s*:\s*["']colab_path["']/.test(viewSrc), "panel must not expose writable colab_path input");
+  assert.ok(viewSrc.includes("d.rev < snap.rev"), "panel must reject out-of-order stale snapshots");
+  assert.ok(viewSrc.includes("epk < snapEp"), "panel must track request epoch across mode switches");
+  assert.ok(viewSrc.includes("expected_backend_mode"), "panel must send expected_backend_mode on billing actions");
+  assert.ok(viewSrc.includes("cancel_failed"), "panel must keep cancel available on ready/cancel_failed runs");
+  assert.ok(viewSrc.includes("preview_switch"), "panel must preview account switch impact before switching");
+  assert.ok(viewSrc.includes("/v1/models"), "OpenAI endpoint curl must target /v1/models");
+  assert.ok(viewSrc.includes("`curl -sS '${cUrl.replace(/'/g, \"'\\\\''\")}'`"), "Copy curl must POSIX-single-quote URL");
+  assert.ok(
+    viewSrc.includes("ewmaRttMs = 0;") &&
+      !viewSrc.includes("failCount = 0; down = false; ewmaRttMs = 0;") &&
+      viewSrc.includes("onHide(); void poll(true);"),
+    "visibilitychange visible must preserve down/failCount until poll(true) succeeds and trigger immediate fresh poll"
+  );
+  assert.ok(viewSrc.includes('NO_HM = new Set(["L4", "G4", "H100", "V5E1", "V6E1"])'), "G4 and H100 must be excluded from high_mem");
+  assert.ok(viewSrc.includes("cross_account: true"), "multi-account overview must wire cross_account stop");
+  assert.ok(viewSrc.includes("confirm_drive"), "panel must wire explicit Drive consent confirmation");
+  assert.ok(viewSrc.includes("code_runs") && viewSrc.includes('"exec"') && viewSrc.includes('"cancel_exec"'), "panel must wire detached code execution");
 });
 
 test("localStorage SWR hydration compacts history, strips hf_token, and overrides stale SSR boot", () => {
@@ -209,7 +234,7 @@ test("fresh-boot poll coalescing, RTT EWMA backoff, and document.hidden pause", 
   assert.equal(canSchedulePoll(true, false, true, false, true), true);
 });
 
-test("theme radiogroup implements WAI-ARIA arrow navigation and roving tabindex", () => {
+test("theme radiogroup implements WAI-ARIA arrow navigation, roving tabindex, and mobile touch targets", () => {
   const mkBtn = (value: string): RadioButtonLike & { value: string; attrs: Map<string, string>; focused: number; clicked: number } => {
     const attrs = new Map<string, string>();
     const btn = {
@@ -257,6 +282,17 @@ test("theme radiogroup implements WAI-ARIA arrow navigation and roving tabindex"
   // Modifier keys and unrelated keys must not hijack navigation
   assert.equal(press("ArrowLeft", radios[2], { altKey: true }), "dark");
   assert.equal(press("Tab", radios[2]), "dark");
+
+  const viewSrc = fs.readFileSync(path.join(panelDir, "colab-view.ts"), "utf8");
+  assert.ok(viewSrc.includes('role: "radiogroup"'), "theme wrapper must expose role=radiogroup");
+  assert.ok(viewSrc.includes('role: "radio"'), "theme buttons must expose role=radio");
+  assert.ok(viewSrc.includes("nextRadioOption") && viewSrc.includes("syncRadioGroup"), "theme radiogroup must wire roving tabindex & arrow navigation");
+
+  const stylesCss = fs.readFileSync(path.join(panelDir, "styles.css"), "utf8");
+  assert.ok(stylesCss.includes("[aria-checked=true]"), "styles.css must style [aria-checked=true] active radio");
+  const mobileBlock = stylesCss.split("@media (max-width:520px)")[1] || "";
+  const touchRule = mobileBlock.match(/[^{}]*\{[^}]*min-height:34px[^}]*\}/)?.[0] || "";
+  assert.ok(touchRule.includes(".ch") && touchRule.includes(".tb"), "mobile touch-target min-height:34px must include .ch and .tb");
 });
 
 test("single-flight host RPC gate enforces maxInFlight === 1 across concurrent act() and poller.trigger()", async (t) => {

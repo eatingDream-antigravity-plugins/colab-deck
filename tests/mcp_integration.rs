@@ -289,6 +289,50 @@ fn mcp_static_resource_delta_poll_and_full_mock_lifecycle() {
     coord.shutdown();
 }
 
+#[test]
+fn axiomatic_design_lower_triangular_module_dependency_invariant() {
+    // Enforce MIT Axiomatic Design Level-1 strict lower-triangularity in source imports:
+    // Layer i may only `use crate::<m>` where layer(m) <= i.
+    let layers: &[(&str, usize)] = &[
+        ("error", 0),
+        ("util", 0),
+        ("location", 1),
+        ("settings", 1),
+        ("host", 2),
+        ("accounts", 2),
+        ("cli", 2),
+        ("mock", 2),
+        ("sessions", 3),
+        ("provision", 3),
+        ("usage", 4),
+        ("guard", 5),
+        ("watchdog", 5),
+        ("tunnel", 6),
+        ("drive", 6),
+        ("quant", 7),
+        ("hf", 7),
+        ("plugins", 7),
+        ("code_exec", 7),
+    ];
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for &(module, my_layer) in layers {
+        let path = src_root.join(format!("{module}.rs"));
+        let text = fs::read_to_string(&path).expect("read module source");
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("use crate::") {
+                let target = rest.split("::").next().unwrap_or("");
+                if let Some(&(_, dep_layer)) = layers.iter().find(|&&(m, _)| m == target) {
+                    assert!(
+                        dep_layer <= my_layer,
+                        "Upper-triangular coupling violation: {module} (L{my_layer}) imports {target} (L{dep_layer})"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn init_connection(
     version: &str,
     extensions: Value,
@@ -1516,6 +1560,7 @@ fn settings_hot_reload_and_structured_error_payloads_work_end_to_end() {
 #[test]
 fn install_script_hardening_and_cli_fail_closed_without_home() {
     let install_sh = include_str!("../scripts/install.sh");
+    assert!(install_sh.contains("--connect-timeout 2 --max-time 5"));
 
     // Runtime verification against newline-injected VERSION, LS_ADDR, and CSRF_TOKEN.
     let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
@@ -1601,6 +1646,7 @@ fn install_script_hardening_and_cli_fail_closed_without_home() {
     ));
     assert!(!recorded.contains("-H"));
     assert!(recorded.contains("header = \"x-codeium-csrf-token: csrf-valid-token\""));
+    assert!(install_sh.contains("refusing archive containing symlinks"));
 
     // Runtime verification that install_file and ensure_safe_dest_tree reject symlinks and swap atomically.
     #[cfg(unix)]
